@@ -1,0 +1,19 @@
+{
+  "account_id": "第一个资金账号",
+  "account_type": "STOCK",
+  "qmt_path": "C:/QMT1/userdata_mini",
+  "accounts": [
+    {
+      "account_id": "第一个资金账号",
+      "account_type": "STOCK",
+      "qmt_path": "C:/QMT1/userdata_mini"
+    },
+    {
+      "account_id": "第二个资金账号",
+      "account_type": "STOCK",
+      "qmt_path": "C:/QMT2/userdata_mini",
+      "reconnect_base_wait": 60.0,
+      "max_reconnect_attempts": 5
+    }
+  ]
+}
