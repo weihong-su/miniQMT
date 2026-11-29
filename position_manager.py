@@ -5661,12 +5661,12 @@ class PositionManager:
         }
         recorded = self._record_trade_after_confirmation(order_id, order_info, trade=trade)
         if recorded:
-            logger.info(
+            logger.debug(
                 f"[外部成交] 已确认交易流水: {stock_code} 委托号={order_id}"
                 f"（未匹配本机待确认委托；落库策略以下单缓存为准，缺失时才记为 external）"
             )
         self.last_position_update_time = 0
-        logger.info(f"[外部成交] {stock_code} 已标记下轮监控强制同步持仓")
+        logger.debug(f"[外部成交] {stock_code} 已标记下轮监控强制同步持仓")
         return recorded
 
     def _pause_grid_after_full_exit(self, stock_code, reason):

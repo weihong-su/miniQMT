@@ -1263,12 +1263,12 @@ class TradingExecutor:
                     if self._trade_record_exists(
                             trade_id, stock_code, trade_time, trade_type, price, volume, amount):
                         logger.info(
-                            f"交易记录已存在，跳过重复写入: 流水号={trade_id}, "
+                            f"历史成交已入账，跳过重复记录: 流水号={trade_id}, "
                             f"stock={stock_code}, type={trade_type}, volume={volume}, price={price:.2f}"
                         )
                         return True
 
-                logger.info(f"保存交易记录: {stock_code}({stock_name}) {trade_type} 价:{price:.2f} 量:{volume} 金额:{amount:.2f} 策略:{strategy}")
+                logger.debug(f"保存交易记录: {stock_code}({stock_name}) {trade_type} 价:{price:.2f} 量:{volume} 金额:{amount:.2f} 策略:{strategy}")
 
                 record = {
                     'stock_code': stock_code,
@@ -1294,7 +1294,7 @@ class TradingExecutor:
 
                 if result == 'duplicate':
                     logger.info(
-                        f"交易记录已存在，跳过重复写入: 流水号={trade_id}, "
+                        f"历史成交已入账，跳过重复记录: 流水号={trade_id}, "
                         f"stock={stock_code}, type={trade_type}, volume={volume}, price={price:.2f}"
                     )
                     return True

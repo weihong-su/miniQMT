@@ -70,6 +70,8 @@ MODULE_NAME_MAP = {
     'maintenance': 'mtn',
     'settlement_db': 'stl',
     'db_migrate': 'mig',
+    'trade_calendar': 'cal',
+    'qmt_ipc_trader': 'ipc',
 }
 
 # ============ 颜色化Formatter ============
