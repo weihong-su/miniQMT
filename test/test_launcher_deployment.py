@@ -42,6 +42,72 @@ class TestCheckPythonEnv(unittest.TestCase):
         self.assertRegex(info["python"], r"^\d+\.\d+\.\d+$")
         self.assertEqual(info["executable"], sys.executable)
 
+    def test_xtquant_checks_both_native_modules(self):
+        with patch("importlib.import_module") as importer, \
+             patch.object(sys, "platform", "win32"):
+            info = _launcher.check_python_env()
+
+        self.assertNotIn("xtquant", info["special_missing"])
+        importer.assert_any_call("xtquant.xtdata")
+        importer.assert_any_call("xtquant.xttrader")
+
+    def test_xtquant_native_import_failure_is_reported(self):
+        for broken_module in ("xtquant.xtdata", "xtquant.xttrader"):
+            with self.subTest(module=broken_module):
+                def import_module(name):
+                    if name == broken_module:
+                        raise ImportError("原生模块无法加载")
+                    return MagicMock()
+
+                with patch("importlib.import_module", side_effect=import_module), \
+                     patch.object(sys, "platform", "win32"):
+                    info = _launcher.check_python_env()
+                    with patch.object(_launcher, "check_python_env", return_value=info), \
+                         patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                        rc = _launcher.cmd_check_env(None)
+
+                self.assertEqual(info["special_missing"], ["xtquant"])
+                self.assertEqual(rc, 1)
+                self.assertIn("原生模块无法加载", stdout.getvalue())
+
+    def test_xtquant_is_unavailable_on_non_windows(self):
+        for platform in ("linux", "darwin"):
+            with self.subTest(platform=platform), \
+                 patch("importlib.import_module"), \
+                 patch.object(sys, "platform", platform):
+                info = _launcher.check_python_env()
+
+            self.assertEqual(info["special_missing"], ["xtquant"])
+            self.assertIn("Windows", info["special_issues"]["xtquant"])
+
+    def test_sdk_is_found_from_launcher_script_directory(self):
+        with tempfile.TemporaryDirectory(prefix="launcher_sdk_") as tmp:
+            root = Path(tmp)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            launcher_path = scripts / "_launcher.py"
+            shutil.copyfile(_launcher.__file__, launcher_path)
+            sdk = root / "xtquant"
+            sdk.mkdir()
+            for name in ("__init__.py", "xtdata.py", "xttrader.py"):
+                (sdk / name).write_text("", encoding="utf-8")
+            code = (
+                "import runpy, sys; "
+                f"ns = runpy.run_path({str(launcher_path)!r}); "
+                "ns['CORE_DEPS'].clear(); ns['XQM_DEPS'].clear(); ns['RPC_DEPS'].clear(); "
+                "sys.platform = 'win32'; "
+                "info = ns['check_python_env'](); "
+                "assert info['special_missing'] == [], info"
+            )
+            env = os.environ.copy()
+            env["PYTHONPATH"] = ""
+            result = _launcher.subprocess.run(
+                [sys.executable, "-c", code], cwd=str(scripts), env=env,
+                capture_output=True, text=True, timeout=30,
+            )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
 
 class TestLauncherConsoleOutput(unittest.TestCase):
     class AsciiOnlyStream(io.StringIO):
@@ -86,6 +152,71 @@ class TestLauncherConsoleOutput(unittest.TestCase):
         self.assertIn("miniQMT", stream.getvalue())
 
 
+class TestInstallDeps(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory(prefix="launcher_install_")
+        self.addCleanup(self.tmpdir.cleanup)
+        self.requirements = Path(self.tmpdir.name) / "requirements.txt"
+        self.requirements.write_text("", encoding="utf-8")
+        patches = [
+            patch.object(_launcher, "REQUIREMENTS_FILE", self.requirements),
+            patch("importlib.util.find_spec", return_value=object()),
+            patch("shutil.which", return_value=None),
+            patch.object(_launcher.subprocess, "call", return_value=0),
+            patch("sys.stdout", new_callable=io.StringIO),
+        ]
+        self.mocks = [p.start() for p in patches]
+        for p in patches:
+            self.addCleanup(p.stop)
+        _, self.find_spec, self.which, self.install, self.stdout = self.mocks
+
+    def test_uses_current_python_when_pip_is_available(self):
+        self.assertEqual(_launcher.cmd_install_deps(None), 0)
+        self.install.assert_called_once_with(
+            [sys.executable, "-m", "pip", "install", "-r", str(self.requirements)],
+            cwd=str(_launcher.PROJECT_ROOT),
+        )
+
+    def test_uses_uv_with_explicit_current_python_when_pip_is_missing(self):
+        self.find_spec.return_value = None
+        self.which.return_value = "C:/tools/uv.exe"
+
+        self.assertEqual(_launcher.cmd_install_deps(None), 0)
+
+        self.install.assert_called_once_with(
+            ["C:/tools/uv.exe", "pip", "install", "--python", sys.executable,
+             "-r", str(self.requirements)],
+            cwd=str(_launcher.PROJECT_ROOT),
+        )
+        self.assertIn("uv.exe", self.stdout.getvalue())
+
+    def test_missing_pip_and_uv_prints_recovery_without_running_installer(self):
+        self.find_spec.return_value = None
+
+        self.assertEqual(_launcher.cmd_install_deps(None), 1)
+
+        self.install.assert_not_called()
+        self.assertIn("ensurepip", self.stdout.getvalue())
+
+    def test_missing_requirements_does_not_run_installer(self):
+        self.requirements.unlink()
+        self.assertEqual(_launcher.cmd_install_deps(None), 1)
+        self.install.assert_not_called()
+
+    def test_installer_failure_code_is_preserved(self):
+        for has_pip in (True, False):
+            with self.subTest(has_pip=has_pip):
+                self.find_spec.return_value = object() if has_pip else None
+                self.which.return_value = "uv"
+                self.install.return_value = 7
+                self.assertEqual(_launcher.cmd_install_deps(None), 7)
+
+    def test_installer_os_error_returns_failure(self):
+        self.install.side_effect = OSError("安装器无法启动")
+        self.assertEqual(_launcher.cmd_install_deps(None), 1)
+        self.assertIn("安装器无法启动", self.stdout.getvalue())
+
+
 class TestSetupWizardHelpers(unittest.TestCase):
     def setUp(self):
         self.tmpdir = Path(tempfile.mkdtemp(prefix="launcher_wizard_"))
@@ -125,6 +256,28 @@ class TestSetupWizardHelpers(unittest.TestCase):
         created, _ = _launcher.ensure_env_file(env_path)
         self.assertFalse(created)
         self.assertEqual(env_path.read_text(encoding="utf-8"), "QMT_API_TOKEN=secret\n")
+
+    def test_generated_env_binds_gateway_to_loopback(self):
+        env_path = self.tmpdir / ".env"
+        _launcher.ensure_env_file(env_path)
+        self.assertIn("XQM_HOST=127.0.0.1", env_path.read_text(encoding="utf-8"))
+
+        with patch.object(_launcher, "ENV_PATH", env_path), \
+             patch.dict(os.environ, {"XQM_HOST": ""}):
+            self.assertEqual(_launcher._xqm_host(), "127.0.0.1")
+
+    def test_gateway_without_host_configuration_binds_to_loopback(self):
+        with patch.object(_launcher, "ENV_PATH", self.tmpdir / "missing.env"), \
+             patch.dict(os.environ, {"XQM_HOST": ""}):
+            self.assertEqual(_launcher._xqm_host(), "127.0.0.1")
+
+    def test_explicit_gateway_host_overrides_generated_default(self):
+        env_path = self.tmpdir / ".env"
+        _launcher.ensure_env_file(env_path)
+
+        with patch.object(_launcher, "ENV_PATH", env_path), \
+             patch.dict(os.environ, {"XQM_HOST": "0.0.0.0"}):
+            self.assertEqual(_launcher._xqm_host(), "0.0.0.0")
 
     def test_ensure_stock_pool_file_creates_empty_pool(self):
         pool_path = self.tmpdir / "stock_pool.json"
@@ -196,6 +349,7 @@ class TestSetupWizardCommand(unittest.TestCase):
         self.assertTrue(_launcher.STOCK_POOL_PATH.exists())
         self.assertTrue(_launcher.CONFIG_PATH.exists())
         self.assertTrue(_launcher.XQM_CONFIG_PATH.exists())
+        self.assertIn("XQM_HOST=127.0.0.1", _launcher.ENV_PATH.read_text(encoding="utf-8"))
 
         account_cfg = json.loads(_launcher.CONFIG_PATH.read_text(encoding="utf-8"))
         self.assertEqual(account_cfg["account_id"], "ACC001")

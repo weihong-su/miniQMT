@@ -1010,8 +1010,8 @@ def _register_routes(app: FastAPI, security_config: SecurityConfig):
         比显示未知更危险。因此只能向主进程要。
 
         Flask 不可达时返回 None（调用方回落为"未知"），**绝不猜测**。
-        注意 web2.0 启动模式下 launcher 会设 QMT_NO_FLASK=1 跳过 Flask，
-        此时本探测必然失败，属预期行为。
+        web2.0 模式仍启动本机 Flask；仅端口已占用时 launcher 才设
+        QMT_NO_FLASK=1 跳过启动。占用者若非目标 Flask，本探测会失败。
         """
         import time as _time
 

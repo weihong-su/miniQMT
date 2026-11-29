@@ -491,10 +491,10 @@ xtquant_manager 在 [_launcher.py](https://github.com/weihong-su/miniQMT/blob/ma
 
 | 常量 | 值 | 用途 |
 |------|----|----|
-| `XQM_DEFAULT_HOST` | `0.0.0.0` | **绑定地址** — 监听全部网卡，对外可达 |
+| `XQM_DEFAULT_HOST` | `127.0.0.1` | **默认绑定地址** — 仅本机访问；可通过 `XQM_HOST` 显式覆盖 |
 | `XQM_CLIENT_HOST` | `127.0.0.1` | **客户端地址** — 本机健康检查、浏览器打开 |
 
-启动后菜单会同时显示「本机 URL」和「局域网 URL」：
+默认只显示本机 URL。如需局域网访问，先设置 API Token，再显式配置 `XQM_HOST=0.0.0.0`；此时菜单会同时显示「本机 URL」和「局域网 URL」：
 
 ```
 ✓ xtquant_manager 已启动

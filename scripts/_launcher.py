@@ -9,7 +9,7 @@ miniQMT 总控制台后端（被 miniqmt.bat 调用）。
   stop  [--accounts a,b] [--force] [--timeout N]   停止账号
   setup-wizard              首次部署向导：检查环境并生成本机配置骨架
   check-env                  检查 Python 版本与核心依赖
-  install-deps               运行 pip install -r utils/requirements.txt
+  install-deps               安装依赖，缺少 pip 时自动使用 uv
   check-config               校验 account_config.json 的合法性与 qmt_path 存在性
   git-pull                   拉取最新代码
   xqm-start                  启动 xtquant_manager 网关
@@ -35,8 +35,10 @@ from __future__ import annotations
 
 import argparse
 import builtins
+import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -98,6 +100,8 @@ def input(prompt=""):  # noqa: A001 - 复用安全 print 输出交互提示
 _configure_stdio_encoding()
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+# 与 main.py 保持相同的导入路径，确保 CLI 能检查仓库自带的 xtquant。
+sys.path.insert(0, str(PROJECT_ROOT))
 CONFIG_PATH  = PROJECT_ROOT / "account_config.json"
 ENV_PATH     = PROJECT_ROOT / ".env"
 STOCK_POOL_PATH = PROJECT_ROOT / "stock_pool.json"
@@ -574,8 +578,11 @@ TUSHARE_TOKEN=
 ENABLE_TUSHARE_DATA_SOURCE=false
 # web1.0 Flask 基础端口，默认 5000；多账号会按账号顺序递增
 # WEB_SERVER_PORT=5000
+# XtQuantManager HTTP 网关默认仅本机访问；局域网访问前先设置 token
+XQM_HOST=127.0.0.1
 # XtQuantManager HTTP 服务端口（web2.0 网关），默认 8888
 # XQM_PORT=8888
+ENABLE_XTQUANT_MANAGER=false
 ENABLE_QMT_IPC_FALLBACK=false
 ENABLE_QMT_RPC_FALLBACK=false
 QMT_RPC_TRANSPORT=redis
@@ -599,7 +606,8 @@ def check_python_env() -> dict:
           "missing": ["pandas", ...],          # pip 可装的缺失模块
           "xqm_missing": ["fastapi", ...],      # web2.0 网关依赖
           "rpc_missing": ["redis"],             # 大QMT RPC 依赖
-          "special_missing": ["xtquant", ...], # 需特殊安装的缺失模块
+          "special_missing": ["xtquant", ...], # 缺失或原生模块不可用的 SDK
+          "special_issues": {"xtquant": "..."}, # 不可用的具体原因
         }
     """
     import importlib
@@ -625,6 +633,7 @@ def check_python_env() -> dict:
         "xqm_missing": [],
         "rpc_missing": [],
         "special_missing": [],
+        "special_issues": {},
     }
     for mod in CORE_DEPS:
         try:
@@ -643,9 +652,16 @@ def check_python_env() -> dict:
             info["rpc_missing"].append(mod)
     for mod in SPECIAL_DEPS:
         try:
-            importlib.import_module(mod)
-        except Exception:
+            if mod == "xtquant":
+                if sys.platform != "win32":
+                    raise ImportError("xtquant 原生 SDK 仅支持 Windows")
+                importlib.import_module("xtquant.xtdata")
+                importlib.import_module("xtquant.xttrader")
+            else:
+                importlib.import_module(mod)
+        except Exception as e:
             info["special_missing"].append(mod)
+            info["special_issues"][mod] = str(e)
     return info
 
 
@@ -802,14 +818,15 @@ def cmd_check_env(_args) -> int:
         for m in info["missing"]:
             print(f"    - {m}")
         print(f"\n  执行菜单 [2] 自动安装，或手动运行:")
-        print(f"    pip install -r utils/requirements.txt")
+        print("    python scripts/_launcher.py install-deps")
     print()
     if not info["special_missing"]:
-        print("✓ QMT SDK (xtquant) 已安装")
+        print("✓ QMT SDK 的 xtdata/xttrader 导入检查通过（尚未验证 QMT 连接）")
     else:
-        print("✗ 缺失 QMT SDK (需手动从 QMT 客户端目录安装):")
+        print("✗ QMT SDK 缺失或不可用:")
         for m in info["special_missing"]:
-            print(f"    - {m}")
+            issue = info.get("special_issues", {}).get(m, "需手动从 QMT 客户端目录安装")
+            print(f"    - {m}: {issue}")
         print("    具体方法见 utils/INSTALL.md")
     print()
     if not info["xqm_missing"]:
@@ -855,12 +872,14 @@ def cmd_setup_wizard(_args) -> int:
 
     if info["missing"]:
         print(f"核心依赖    : ✗ 缺失 {', '.join(info['missing'])}")
-        blockers.append("安装核心依赖: pip install -r utils/requirements.txt")
+        blockers.append("安装核心依赖: python scripts/_launcher.py install-deps")
     else:
         print("核心依赖    : ✓ 通过")
 
     if info["special_missing"]:
-        print(f"QMT SDK     : ✗ 缺失 {', '.join(info['special_missing'])}")
+        print(f"QMT SDK     : ✗ 缺失或不可用 {', '.join(info['special_missing'])}")
+        for issue in info.get("special_issues", {}).values():
+            print(f"  {issue}")
         blockers.append("安装 xtquant：请按 utils/INSTALL.md 从 QMT 客户端目录配置")
     else:
         print("QMT SDK     : ✓ 通过")
@@ -987,20 +1006,29 @@ def cmd_install_deps(_args) -> int:
     if not REQUIREMENTS_FILE.exists():
         print(f"[错误] 找不到依赖文件: {REQUIREMENTS_FILE}")
         return 1
-    print(f"将运行: pip install -r {REQUIREMENTS_FILE}")
-    print("(xtquant 可能失败，需手动从 QMT 客户端安装；其他依赖应正常)")
+    if importlib.util.find_spec("pip") is not None:
+        cmd = [sys.executable, "-m", "pip", "install", "-r", str(REQUIREMENTS_FILE)]
+    else:
+        uv_exe = shutil.which("uv")
+        if not uv_exe:
+            print("[错误] 当前 Python 没有 pip，且未找到 uv。请先运行:")
+            print(f"  {subprocess.list2cmdline([sys.executable, '-m', 'ensurepip', '--upgrade'])}")
+            return 1
+        cmd = [uv_exe, "pip", "install", "--python", sys.executable,
+               "-r", str(REQUIREMENTS_FILE)]
+    print(f"将运行: {subprocess.list2cmdline(cmd)}")
+    print("(xtquant 需使用与当前 Python 版本匹配的 QMT SDK)")
     print()
-    cmd = [sys.executable, "-m", "pip", "install", "-r", str(REQUIREMENTS_FILE)]
     try:
         rc = subprocess.call(cmd, cwd=str(PROJECT_ROOT))
     except OSError as e:
-        print(f"[错误] 启动 pip 失败: {e}")
+        print(f"[错误] 启动依赖安装器失败: {e}")
         return 1
     print()
     if rc == 0:
         print("✓ 安装完成")
     else:
-        print(f"⚠ pip 退出码 = {rc}（xtquant 失败属正常，其余请检查日志）")
+        print(f"⚠ 依赖安装退出码 = {rc}，请检查安装日志及 QMT SDK 兼容性")
     return rc
 
 
@@ -1060,7 +1088,7 @@ def cmd_git_pull(_args) -> int:
 # ============================================================================
 # XtQuantManager 网关管理
 # ============================================================================
-XQM_DEFAULT_HOST = "0.0.0.0"        # 绑定地址：全部网卡（含 WAN/LAN/本机）
+XQM_DEFAULT_HOST = "127.0.0.1"      # 默认仅绑定本机；局域网访问需显式设置 XQM_HOST
 XQM_CLIENT_HOST  = "127.0.0.1"      # 客户端访问地址：本机健康检查/UI 打开（0.0.0.0 不能作客户端目标）
 XQM_DEFAULT_PORT = 8888
 XQM_MODULE = "xtquant_manager"
@@ -2433,7 +2461,7 @@ def cmd_menu(_args) -> int:
             print("  [首次部署 / 环境]")
             print("   [0] 首次部署向导（新电脑推荐先运行）")
             print("   [1] 检查 Python 环境与核心依赖")
-            print("   [2] 安装/更新 Python 依赖 (pip install -r utils/requirements.txt)")
+            print("   [2] 安装/更新 Python 依赖 (自动选择 pip/uv)")
             print("   [3] 检查配置文件 (account_config.json, qmt_path)")
             print("   [4] 拉取最新代码 (git pull)")
 

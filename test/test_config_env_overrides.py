@@ -14,6 +14,7 @@ class TestConfigEnvOverrides(unittest.TestCase):
             "ENABLE_BAOSTOCK_STOCK_NAME_LOOKUP",
             "ENABLE_BAOSTOCK_HISTORY_DATA",
             "XQM_PORT",
+            "ENABLE_XTQUANT_MANAGER",
             "XTQUANT_MANAGER_URL",
             "WEB_SERVER_PORT",
             "WEB_PUBLIC_MODE",
@@ -74,6 +75,28 @@ class TestConfigEnvOverrides(unittest.TestCase):
 
         self.assertEqual(config.XTQUANT_MANAGER_PORT, 8890)
         self.assertEqual(config.XTQUANT_MANAGER_URL, "http://127.0.0.1:8891")
+
+    def test_xtquant_manager_switch_reads_env(self):
+        for value, expected in (("true", True), ("1", True), ("false", False), ("0", False)):
+            with self.subTest(value=value):
+                os.environ["ENABLE_XTQUANT_MANAGER"] = value
+                self.assertEqual(self._reload_config().ENABLE_XTQUANT_MANAGER, expected)
+
+        os.environ.pop("ENABLE_XTQUANT_MANAGER", None)
+        self.assertFalse(self._reload_config().ENABLE_XTQUANT_MANAGER)
+
+    def test_xtquant_manager_switch_reads_dotenv_with_env_priority(self):
+        with tempfile.TemporaryDirectory(prefix="config_gateway_env_") as tmpdir:
+            path = os.path.join(tmpdir, ".env")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("ENABLE_XTQUANT_MANAGER=true\n")
+            os.environ.pop("ENABLE_XTQUANT_MANAGER", None)
+            self._reload_config()._load_dotenv_fallback(path)
+            self.assertTrue(self._reload_config().ENABLE_XTQUANT_MANAGER)
+
+            os.environ["ENABLE_XTQUANT_MANAGER"] = "false"
+            self._reload_config()._load_dotenv_fallback(path)
+            self.assertFalse(self._reload_config().ENABLE_XTQUANT_MANAGER)
 
     def test_web_server_port_reads_env(self):
         os.environ["WEB_SERVER_PORT"] = "5100"

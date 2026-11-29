@@ -375,7 +375,7 @@ ACCOUNT_CONFIG = get_account_config()
 # ======================= XtQuantManager 集成开关 =======================
 # False（默认）: 直接使用本地 xtquant 接口（现有行为不变）
 # True: 所有 xtquant 调用通过 XtQuantManager HTTP 服务路由
-ENABLE_XTQUANT_MANAGER = False
+ENABLE_XTQUANT_MANAGER = _env_bool("ENABLE_XTQUANT_MANAGER", False)
 # XtQuantManager 服务地址（ENABLE_XTQUANT_MANAGER=True 时生效）
 XTQUANT_MANAGER_PORT = _env_int("XQM_PORT", 8888, 1, 65535)
 XTQUANT_MANAGER_URL = os.environ.get("XTQUANT_MANAGER_URL") or f"http://127.0.0.1:{XTQUANT_MANAGER_PORT}"
