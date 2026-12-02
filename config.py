@@ -409,13 +409,16 @@ QMT_IPC_DONE_LOOKBACK_SECONDS = 86400
 QMT_IPC_SNAPSHOT_MAX_AGE_SECONDS = 90.0  # 账户快照最大年龄，过期数据不参与持仓同步
 QMT_IPC_QUOTE_INTERVAL_SECONDS = 2.0  # 大 QMT 行情导出周期
 QMT_IPC_QUOTE_MAX_AGE_SECONDS = 15.0  # 连续交易时段行情来源时间的最大年龄
-QMT_IPC_READ_RETRIES = 2  # 瞬态共享冲突时的额外读取次数
-QMT_IPC_READ_RETRY_DELAY_SECONDS = 0.02  # 每次额外读取前等待时间
+QMT_IPC_READ_RETRIES = 5  # 瞬态共享冲突时的额外读取次数（线性退避总窗口约 300ms）
+QMT_IPC_READ_RETRY_DELAY_SECONDS = 0.02  # 每次额外读取前的线性退避基数(秒): delay * (attempt + 1)
 QMT_IPC_TIMESTAMP_FUTURE_TOLERANCE_SECONDS = 5.0  # 允许的时钟偏差
+QMT_IPC_SESSION_TRANSITION_GRACE_SECONDS = 10.0  # 开盘/午盘切换过渡期(秒)：仍拒绝旧报价，但不计健康失败、日志降级
 QMT_IPC_RECONNECT_MAX_INTERVAL_SECONDS = 300.0  # 完整重连失败后的退避上限
 QMT_IPC_HEALTH_PROBE_INTERVAL_SECONDS = 5.0  # 独立恢复探测，不受完整重连退避影响
 QMT_IPC_PREFLIGHT_LEAD_SECONDS = 300.0  # 盘前同步前提前检查生产端就绪状态
 PREMARKET_SNAPSHOT_RETRY_SECONDS = 15.0  # 仅在既定盘前补偿窗口内重试不完整开盘快照
+PREMARKET_IPC_OPEN_SNAPSHOT_WAIT_SECONDS = 35.0  # IPC 开盘快照等待新一份 >=09:25 账户快照的最大秒数
+PREMARKET_IPC_OPEN_SNAPSHOT_POLL_SECONDS = 2.0  # IPC 开盘快照轮询等待间隔(秒)
 
 # ======================= 大QMT RPC Fallback（xtquant_big_convert）=======================
 # xttrader 降级替代方案：通过 Redis/ZMQ/MySQL RPC 远程驱动大QMT内置Python执行交易。
@@ -633,6 +636,12 @@ WEB_TRADE_RECORDS_DISPLAY_DAYS = 60  # 下单日志仅展示最近N天（约2个
 LOG_CLEANUP_DAYS = 30  # 保留最近30天的日志
 LOG_CLEANUP_TIME = "00:00:00"  # 每天凌晨执行清理
 LOG_CLEANUP_CHECK_INTERVAL = 60  # 到点后每天清理一次，允许错过指定分钟
+# 活动主日志文件保护列表：不直接删除活动主文件，仅清理其轮转/历史副本（如 *.log.1）
+LOG_CLEANUP_PROTECTED_NAMES = (
+    "qmt_trading.log",
+    "miniqmt_autobuy.log",
+    "xqm_manager.log",
+)
 
 # ======================= 数据库维护配置 =======================
 DB_MAINTENANCE_TIME = "00:10:00"  # 每天非交易时段执行维护
@@ -797,6 +806,23 @@ def _is_in_trade_schedule(now, schedule):
 def is_continuous_trade_time(now=None):
     """判断是否处于真实连续竞价时段，不受模拟或调试开关影响。"""
     return _is_in_trade_schedule(now or datetime.now(), CONTINUOUS_TRADE_TIME)
+
+
+def is_session_transition_grace_period(now=None, grace_seconds=None):
+    """判断是否处于连续竞价刚开盘（09:30 / 13:00 起若干秒）的过渡窗口。"""
+    current = now or datetime.now()
+    if not is_continuous_trade_time(current):
+        return False
+    grace = QMT_IPC_SESSION_TRANSITION_GRACE_SECONDS if grace_seconds is None else float(grace_seconds)
+    if grace <= 0:
+        return False
+    for key in ("morning_start", "afternoon_start"):
+        start_clock = datetime.strptime(CONTINUOUS_TRADE_TIME[key], "%H:%M:%S").time()
+        start_at = datetime.combine(current.date(), start_clock)
+        elapsed = (current - start_at).total_seconds()
+        if 0.0 <= elapsed <= grace:
+            return True
+    return False
 
 
 def is_market_hours(now=None):

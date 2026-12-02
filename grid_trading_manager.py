@@ -2629,6 +2629,16 @@ class GridTradingManager:
                     order_id=order_id,
                     order_updates=order_updates
                 )
+                if side == 'SELL' and hasattr(self.db, 'get_grid_session'):
+                    try:
+                        refreshed = self.db.get_grid_session(session.id)
+                        if isinstance(refreshed, dict) and refreshed.get('current_investment') is not None:
+                            session.current_investment = self._safe_float(
+                                refreshed.get('current_investment'),
+                                session.current_investment
+                            )
+                    except Exception:
+                        pass
             else:
                 self.db.record_grid_trade(trade_data)
                 self.db.update_grid_session(session.id, updates)

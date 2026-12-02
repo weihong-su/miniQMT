@@ -35,6 +35,8 @@ PROCESSING_STALE_SEC = int(os.environ.get("QMT_IPC_PROCESSING_STALE_SEC", "120")
 DONE_RETENTION_SEC = int(os.environ.get("QMT_IPC_DONE_RETENTION_SEC", "86400"))
 SNAPSHOT_INTERVAL_SEC = 30
 SNAPSHOT_TASK_STALE_SEC = int(os.environ.get("QMT_IPC_SNAPSHOT_TASK_STALE_SEC", "60"))
+SNAPSHOT_FAIL_BACKOFF_THRESHOLD = int(os.environ.get("QMT_IPC_SNAPSHOT_FAIL_BACKOFF_THRESHOLD", "3"))
+SNAPSHOT_FAIL_BACKOFF_SEC = int(os.environ.get("QMT_IPC_SNAPSHOT_FAIL_BACKOFF_SEC", "300"))
 HEARTBEAT_INTERVAL_SEC = float(os.environ.get("QMT_IPC_HEARTBEAT_INTERVAL_SEC", "2.0"))
 XT_CONNECT_TIMEOUT_SEC = int(os.environ.get("QMT_IPC_XT_CONNECT_TIMEOUT_SEC", "8"))
 XT_QUERY_TIMEOUT_SEC = int(os.environ.get("QMT_IPC_XT_QUERY_TIMEOUT_SEC", "5"))
@@ -55,6 +57,8 @@ ORDER_CANCELED = 54
 ORDER_REJECTED = 57
 
 _LAST_SNAPSHOT_ATTEMPT = {}
+_SNAPSHOT_FAILURES = {}
+_VBA_QUERY_STYLE = {}
 _LAST_QUOTES = {}
 _QUOTE_ERRORS = {}
 _CONTEXT_INFO = {"obj": None}
@@ -71,7 +75,7 @@ _LOG_LOCK = threading.Lock()
 _EXPORT_LOCK = threading.Lock()
 _EXPORT_STATE = {}
 _EXECUTOR_STARTED_AT = datetime.now().isoformat()
-_EXECUTOR_VERSION = "2026.11.26.1"
+_EXECUTOR_VERSION = "2026.12.02.1"
 
 
 def _rotate_log(path):
@@ -398,15 +402,41 @@ def _record_export(acc, kind, success=None, error=None):
                 state["last_success_at"] = state["last_attempt_at"]
 
 
+def _record_snapshot_outcome(account_id, success):
+    key = str(account_id)
+    if success:
+        prev = _SNAPSHOT_FAILURES.pop(key, None)
+        if prev and prev.get("count", 0) >= SNAPSHOT_FAIL_BACKOFF_THRESHOLD:
+            log("[%s] snapshot recovered after %d consecutive failures" % (key, prev["count"]))
+        return
+    state = _SNAPSHOT_FAILURES.get(key) or {"count": 0, "next_attempt_at": 0.0}
+    state["count"] = int(state.get("count", 0)) + 1
+    if SNAPSHOT_FAIL_BACKOFF_THRESHOLD > 0 and state["count"] >= SNAPSHOT_FAIL_BACKOFF_THRESHOLD:
+        backoff = max(SNAPSHOT_INTERVAL_SEC, SNAPSHOT_FAIL_BACKOFF_SEC)
+        state["next_attempt_at"] = time.time() + backoff
+        log("[%s] snapshot failed %d times consecutively, backing off %ds" % (
+            key, state["count"], backoff))
+    _SNAPSHOT_FAILURES[key] = state
+
+
+def _vba_arg_candidates(account_id, account_type, kind_upper, kind_lower):
+    preferred = _VBA_QUERY_STYLE.get(str(account_id))
+    upper = ("upper", (account_id, account_type.upper(), kind_upper))
+    lower = ("lower", (account_id, account_type.lower(), kind_lower))
+    return [lower, upper] if preferred == "lower" else [upper, lower]
+
+
 def write_snapshot(acc):
     _record_export(acc, "account")
     try:
         result = _write_snapshot(acc)
         _record_export(acc, "account", bool(result),
                        acc.pop("_snapshot_error", "account export failed; see executor log"))
+        _record_snapshot_outcome(acc["account_id"], bool(result))
         return result
     except Exception as error:
         _record_export(acc, "account", False, str(error))
+        _record_snapshot_outcome(acc["account_id"], False)
         raise
 
 
@@ -425,8 +455,7 @@ def _write_snapshot(acc):
 
     account, positions = None, None
     account_type = acc.get("account_type", "STOCK")
-    for args in [(account_id, account_type.upper(), "ACCOUNT"),
-                 (account_id, account_type.lower(), "account")]:
+    for style, args in _vba_arg_candidates(account_id, account_type, "ACCOUNT", "account"):
         try:
             data = gtdd(*args)
             if data:
@@ -442,6 +471,7 @@ def _write_snapshot(acc):
                     "frozen": float(getattr(o, "m_dFrozen", 0)),
                     "pnl": 0.0,
                 }
+                _VBA_QUERY_STYLE[str(account_id)] = style
                 break
         except Exception as e:
             log("[%s] snapshot VBA ACCOUNT failed args=%s: %s" % (
@@ -451,8 +481,7 @@ def _write_snapshot(acc):
         log("[%s] snapshot failed: VBA returned no account data" % account_id)
         return False
 
-    for args in [(account_id, account_type.upper(), "POSITION"),
-                 (account_id, account_type.lower(), "position")]:
+    for style, args in _vba_arg_candidates(account_id, account_type, "POSITION", "position"):
         try:
             pos_data = gtdd(*args)
             if pos_data is None:
@@ -484,6 +513,7 @@ def _write_snapshot(acc):
                 candidate.append(row)
             positions = candidate
             account["market_value"] = total_mv
+            _VBA_QUERY_STYLE[str(account_id)] = style
             break
         except Exception as e:
             log("[%s] snapshot VBA POSITION failed args=%s: %s" % (
@@ -1088,6 +1118,9 @@ def archive_old(acc):
 def _snapshot_due(acc):
     account_id = acc["account_id"]
     now = time.time()
+    fail_state = _SNAPSHOT_FAILURES.get(str(account_id))
+    if fail_state and now < float(fail_state.get("next_attempt_at", 0.0) or 0.0):
+        return False
     last = _LAST_SNAPSHOT_ATTEMPT.get(account_id, 0)
     if now - last < SNAPSHOT_INTERVAL_SEC:
         return False

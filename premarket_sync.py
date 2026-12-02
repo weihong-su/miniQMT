@@ -201,6 +201,49 @@ def check_ipc_readiness():
     return state
 
 
+def _wait_for_ipc_post_auction_account_snapshot(position_manager, target_time, window_end):
+    """IPC 模式下拍开盘快照前，等待新一份时间戳 >= target_time(09:25:00) 的账户快照。
+
+    避免 09:25:05 拍开盘净值时读到 09:24:xx 集合竞价定盘前的旧 account.json，
+    导致与 09:25 集合竞价行情错位并长期标记 pending_review。
+    """
+    if config.ENABLE_SIMULATION_MODE or not config.ENABLE_QMT_IPC_FALLBACK:
+        return
+    trader = getattr(position_manager, "qmt_trader", None)
+    reader = getattr(trader, "_read_account_snapshot", None)
+    if not callable(reader):
+        return
+    max_wait = float(getattr(config, "PREMARKET_IPC_OPEN_SNAPSHOT_WAIT_SECONDS", 35.0) or 0.0)
+    poll = max(0.2, float(getattr(config, "PREMARKET_IPC_OPEN_SNAPSHOT_POLL_SECONDS", 2.0) or 2.0))
+    if max_wait <= 0:
+        return
+
+    from qmt_ipc_data import source_timestamp
+    target_ts = target_time.timestamp()
+    deadline = min(window_end, datetime.now() + timedelta(seconds=max_wait))
+    waited = False
+    while True:
+        try:
+            snap = reader()
+            snap_ts = source_timestamp(snap.get("timestamp")) if isinstance(snap, dict) else None
+            if snap_ts is not None and snap_ts >= target_ts:
+                if waited:
+                    logger.info(f"开盘快照前已等到集合竞价后账户快照: asof={snap.get('timestamp')}")
+                return
+        except Exception:
+            pass
+        now = datetime.now()
+        remaining = (deadline - now).total_seconds()
+        if remaining <= 0:
+            if waited:
+                logger.warning("等待 09:25 后 IPC 账户快照超时，按当前最新快照继续拍开盘快照")
+            return
+        if not waited:
+            logger.info(f"IPC 账户快照早于 {target_time.strftime('%H:%M:%S')}，短暂等待集合竞价后快照刷新(上限{max_wait:.0f}秒)")
+            waited = True
+        time.sleep(min(poll, remaining))
+
+
 def _take_open_snapshot_with_retry(position_manager):
     """仅在原有盘前补偿窗口内重试，窗口外不伪补开盘数据。"""
     import settlement_db
@@ -210,6 +253,7 @@ def _take_open_snapshot_with_retry(position_manager):
     end = start + timedelta(minutes=config.PREMARKET_SYNC_TIME["compensation_window_minutes"])
     if not start <= now < end:
         return -1, False, False
+    _wait_for_ipc_post_auction_account_snapshot(position_manager, start, end)
     while True:
         rows, equity_ok = settlement_db.take_snapshot(position_manager, settlement_db.SNAPSHOT_OPEN)
         fresh = (config.ENABLE_SIMULATION_MODE or not config.ENABLE_QMT_IPC_FALLBACK or

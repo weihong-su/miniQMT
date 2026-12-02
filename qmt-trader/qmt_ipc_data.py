@@ -57,7 +57,7 @@ def _read_snapshot_json(path):
             transient = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (32, 33)
             if not transient or attempt >= config.QMT_IPC_READ_RETRIES:
                 raise
-            time.sleep(config.QMT_IPC_READ_RETRY_DELAY_SECONDS)
+            time.sleep(config.QMT_IPC_READ_RETRY_DELAY_SECONDS * (attempt + 1))
 
 
 def read_snapshot(root, account, name, max_age, value=None):

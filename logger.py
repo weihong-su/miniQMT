@@ -342,8 +342,23 @@ def reset_log_throttle(key=None):
             _throttle_state.pop(key, None)
 
 
+def _is_protected_active_log(filename):
+    """判断是否为受保护的活动主日志文件（仅清理轮转/历史文件，不直接删活动主文件）。"""
+    protected = set(getattr(config, 'LOG_CLEANUP_PROTECTED_NAMES', (
+        'qmt_trading.log', 'miniqmt_autobuy.log', 'xqm_manager.log',
+    )))
+    current_log = os.path.basename(getattr(config, 'LOG_FILE', '') or '')
+    if current_log:
+        protected.add(current_log)
+    if filename in protected:
+        return True
+    if filename.startswith('account_') and filename.endswith('.log'):
+        return True
+    return False
+
+
 def clean_old_logs(days=None):
-    """清理指定天数前的日志文件"""
+    """清理指定天数前的历史日志文件（跳过活动主日志，占用文件降级为 WARNING）。"""
     if days is None:
         days = config.LOG_CLEANUP_DAYS
 
@@ -362,13 +377,24 @@ def clean_old_logs(days=None):
 
     # 检查每个日志文件的修改时间
     for log_file in log_files:
+        basename = os.path.basename(log_file)
+        if _is_protected_active_log(basename):
+            logger.debug(f"跳过活动主日志文件: {basename}")
+            continue
         file_mtime = os.path.getmtime(log_file)
         if file_mtime < cutoff_timestamp:
             try:
                 os.remove(log_file)
-                logger.info(f"删除旧日志: {os.path.basename(log_file)}")
+                logger.info(f"删除旧日志: {basename}")
+            except PermissionError as e:
+                logger.warning(f"跳过占用中的旧日志: {log_file} - {e}")
+            except OSError as e:
+                if getattr(e, 'winerror', None) in (32, 33):
+                    logger.warning(f"跳过占用中的旧日志: {log_file} - {e}")
+                else:
+                    logger.error(f"删除失败: {log_file} - {e}")
             except Exception as e:
-                logger.error(f"删除失败: {os.path.basename(log_file)} - {str(e)[:30]}")
+                logger.error(f"删除失败: {log_file} - {e}")
 
     logger.info("日志清理完成")
 

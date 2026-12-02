@@ -2026,10 +2026,23 @@ class PositionManager:
                         final_base_cost_price = p_base_cost_price
 
                     # 如果最高价发生可见变化，强制重新计算止损价格
+                    highest_changed_logged = False
                     if _price_changed_at_display_precision(old_db_highest_price, final_highest_price):
-                        logger.info(f"{stock_code} 最高价变化：{_fmt_optional_price(old_db_highest_price)} -> {_fmt_optional_price(final_highest_price)}，重新计算止损价格")
                         calculated_slp = self.calculate_stop_loss_price(final_cost_price, final_highest_price, final_profit_triggered)
                         final_stop_loss_price = round(calculated_slp, 2) if calculated_slp is not None else None
+                        old_slp = float(result_row['stop_loss_price']) if result_row['stop_loss_price'] is not None else None
+                        if final_stop_loss_price != old_slp:
+                            logger.info(
+                                f"{stock_code} 最高价变化：{_fmt_optional_price(old_db_highest_price)} -> "
+                                f"{_fmt_optional_price(final_highest_price)}，止损价更新：{_fmt_optional_price(old_slp)} -> "
+                                f"{_fmt_optional_price(final_stop_loss_price)}"
+                            )
+                        else:
+                            logger.info(
+                                f"{stock_code} 最高价变化：{_fmt_optional_price(old_db_highest_price)} -> "
+                                f"{_fmt_optional_price(final_highest_price)}"
+                            )
+                        highest_changed_logged = True
 
                     # 🔑 如果成本价发生变化（补仓摊薄），也强制重新计算止损价格
                     elif old_db_cost_price is not None and abs(old_db_cost_price - final_cost_price) > 0.01:
@@ -2063,9 +2076,9 @@ class PositionManager:
                     # 【关键修改】使用字典访问记录变化
                     if final_profit_triggered != existing_profit_triggered:
                         logger.info(f"更新 {stock_code} 持仓: 首次止盈触发: 从 {existing_profit_triggered} 到 {final_profit_triggered}")
-                    elif abs(final_highest_price - (old_db_highest_price or 0)) > 0.01:
+                    elif not highest_changed_logged and abs(final_highest_price - (old_db_highest_price or 0)) > 0.01:
                         logger.info(f"更新 {stock_code} 持仓: 最高价: 从 {_fmt_optional_price(old_db_highest_price)} 到 {_fmt_optional_price(final_highest_price)}")
-                    elif final_stop_loss_price != (float(result_row['stop_loss_price']) if result_row['stop_loss_price'] is not None else None):  # 替代 result[3]
+                    elif not highest_changed_logged and final_stop_loss_price != (float(result_row['stop_loss_price']) if result_row['stop_loss_price'] is not None else None):  # 替代 result[3]
                         logger.info(f"更新 {stock_code} 持仓: 止损价: 从 {_fmt_optional_price(result_row['stop_loss_price'])} 到 {_fmt_optional_price(final_stop_loss_price)}")
 
                 else:
@@ -2515,8 +2528,16 @@ class PositionManager:
                     or total <= 0 or cash < 0 or frozen < 0 or market_value < 0):
                 raise ValueError('资产金额无效')
         except (KeyError, TypeError, ValueError) as exc:
-            log_throttled(logger, logging.WARNING, 'asset_consistency_unavailable',
-                          f'[ASSET_CONSISTENCY] 暂无法核对总资产: {exc}')
+            in_grace = (
+                getattr(config, 'ENABLE_QMT_IPC_FALLBACK', False)
+                and getattr(config, 'is_session_transition_grace_period', lambda: False)()
+            )
+            log_throttled(
+                logger,
+                logging.DEBUG if in_grace else logging.WARNING,
+                'asset_consistency_unavailable_grace' if in_grace else 'asset_consistency_unavailable',
+                f'[ASSET_CONSISTENCY] 暂无法核对总资产: {exc}'
+            )
             return
 
         estimated = cash + frozen + market_value
@@ -5317,10 +5338,18 @@ class PositionManager:
                                     diagnostic = dict(reason="diagnostic_unavailable",
                                                       message="行情不可用且诊断读取失败", detail=str(exc))
                                 diagnostic = diagnostic if isinstance(diagnostic, dict) else {}
+                                reason = diagnostic.get('reason', 'unavailable')
+                                in_transition_grace = (
+                                    reason == 'quote_expired'
+                                    and getattr(config, 'is_session_transition_grace_period', lambda: False)()
+                                )
                                 log_throttled(
-                                    logger, logging.WARNING, f"ipc_quote_unavailable:{stock_code}",
+                                    logger,
+                                    logging.DEBUG if in_transition_grace else logging.WARNING,
+                                    (f"ipc_quote_transition_grace:{stock_code}"
+                                     if in_transition_grace else f"ipc_quote_unavailable:{stock_code}"),
                                     f"[IPC_QUOTE] {stock_code} {diagnostic.get('message', '行情不可用')}，跳过信号检测 "
-                                    f"(reason={diagnostic.get('reason', 'unavailable')}, "
+                                    f"(reason={reason}, "
                                     f"quote_time={diagnostic.get('quote_asof')}, age={diagnostic.get('quote_age_seconds')}, "
                                     f"max_age={diagnostic.get('max_age_seconds')}, exported_at={diagnostic.get('exported_at')}, "
                                     f"detail={diagnostic.get('detail', '')})")
@@ -5328,6 +5357,7 @@ class PositionManager:
                                 logger.warning(f"{stock_code} 获取行情失败,跳过本次检查")
                             continue
                         reset_log_throttle(f"ipc_quote_unavailable:{stock_code}")
+                        reset_log_throttle(f"ipc_quote_transition_grace:{stock_code}")
 
                         current_price = float(latest_quote.get('lastPrice', 0))
                         if current_price <= 0:

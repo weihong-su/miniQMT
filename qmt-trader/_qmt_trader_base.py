@@ -120,14 +120,14 @@ def select_data_type(stock='600031'):
 
 
 def select_slippage(stock='600031', price=15.01, trader_type='buy', slippage=0.01):
-    """滑点计算，与 easy_qmt_trader 一致。"""
+    """滑点计算，与 easy_qmt_trader 一致，按标的最小变动价位精度取整避免浮点尾数。"""
     if not price or price <= 0:
         return price
     data_type = select_data_type(stock)
+    precision = 3 if data_type in ('fund', 'bond') else 2
     slip = slippage / 10 if data_type in ('fund', 'bond') else slippage
-    if trader_type in ('buy', STOCK_BUY, 23):
-        return price + slip
-    return price - slip
+    adjusted = price + slip if trader_type in ('buy', STOCK_BUY, 23) else price - slip
+    return round(adjusted, precision)
 
 
 # ------------------------------------------------------------------

@@ -438,15 +438,15 @@ class easy_qmt_trader:
         if data_type=='fund' or data_type=='bond':
             slippage=self.slippage/10
             if trader_type=='buy' or trader_type==23:
-                price=price+slippage
+                price=round(price+slippage, 3)
             else:
-                price=price-slippage
+                price=round(price-slippage, 3)
         else:
             slippage=self.slippage
             if trader_type=='buy' or trader_type==23:
-                price=price+slippage
+                price=round(price+slippage, 2)
             else:
-                price=price-slippage
+                price=round(price-slippage, 2)
         return price
     def check_is_trader_date_1(self,trader_time=4,start_date=9,end_date=14,start_mi=0,jhjj='否'):
         '''

@@ -58,9 +58,11 @@ class MarketDataHealthTracker:
         self._events = defaultdict(
             lambda: deque(maxlen=getattr(config, "MARKET_HEALTH_MAX_EVENTS", 100))
         )
+        self._stale_quotes = {}
         self._lock = threading.Lock()
 
-    def record(self, source, purpose, stock_code, ok, latency_ms=0, reason="", data_quality_ok=True):
+    def record(self, source, purpose, stock_code, ok, latency_ms=0, reason="",
+               data_quality_ok=True, count_as_failure=True):
         if not getattr(config, "MARKET_HEALTH_ENABLED", True):
             return
 
@@ -75,9 +77,58 @@ class MarketDataHealthTracker:
             "latency_ms": max(0, int(latency_ms or 0)),
             "reason": str(reason or ("success" if ok else "unknown")),
             "data_quality_ok": bool(data_quality_ok),
+            "affects_health": True if ok else bool(count_as_failure),
         }
         with self._lock:
             self._events[key].append(event)
+
+    def record_stale_quote(self, stock_code, age_seconds=None, reason="quote_expired"):
+        """累计单股报价来源停顿/过期拦截统计，独立于通道故障评分。"""
+        if not getattr(config, "MARKET_HEALTH_ENABLED", True):
+            return
+        code = self._normalize_stock_code(stock_code)
+        now = time.time()
+        age = None
+        if age_seconds is not None:
+            try:
+                val = float(age_seconds)
+                if val == val and val >= 0:
+                    age = round(val, 3)
+            except (TypeError, ValueError):
+                age = None
+        with self._lock:
+            entry = self._stale_quotes.get(code)
+            if entry is None:
+                entry = {
+                    "reject_count": 0,
+                    "max_age_seconds": None,
+                    "last_age_seconds": None,
+                    "last_reason": str(reason or "quote_expired"),
+                    "last_ts": now,
+                }
+                self._stale_quotes[code] = entry
+            entry["reject_count"] += 1
+            entry["last_reason"] = str(reason or "quote_expired")
+            entry["last_ts"] = now
+            if age is not None:
+                entry["last_age_seconds"] = age
+                prev_max = entry["max_age_seconds"]
+                if prev_max is None or age > prev_max:
+                    entry["max_age_seconds"] = age
+
+    def get_stale_quote_stats(self):
+        with self._lock:
+            result = {}
+            for code, entry in sorted(self._stale_quotes.items()):
+                result[code] = {
+                    "reject_count": entry["reject_count"],
+                    "max_age_seconds": entry["max_age_seconds"],
+                    "last_age_seconds": entry["last_age_seconds"],
+                    "last_reason": entry["last_reason"],
+                    "last_seen_at": datetime.fromtimestamp(entry["last_ts"]).strftime("%Y-%m-%d %H:%M:%S"),
+                    "_last_ts": entry["last_ts"],
+                }
+            return result
 
     def get_score(self, source=None, purpose=None, stock_code=None):
         events = self._collect_events(source, purpose, stock_code)
@@ -107,6 +158,12 @@ class MarketDataHealthTracker:
                     )
                 stock_entry[purpose] = purpose_entry
 
+        stale_stats = self.get_stale_quote_stats()
+        stale_public = {
+            code: {k: v for k, v in info.items() if not k.startswith("_")}
+            for code, info in stale_stats.items()
+        }
+
         return {
             "enabled": getattr(config, "MARKET_HEALTH_ENABLED", True),
             "observe_only": getattr(config, "MARKET_HEALTH_OBSERVE_ONLY", True),
@@ -114,6 +171,7 @@ class MarketDataHealthTracker:
             "overall": overall,
             "sources": sources,
             "stocks": stocks,
+            "stale_quotes": stale_public,
             "trading": {
                 "min_score": getattr(config, "MARKET_HEALTH_TRADING_MIN_SCORE", 70),
                 "allow_mootdx": getattr(config, "MARKET_HEALTH_ALLOW_MOOTDX_FOR_TRADING", False),
@@ -145,6 +203,18 @@ class MarketDataHealthTracker:
 
         if bad_stocks:
             parts.append("异常股票:" + ",".join(bad_stocks[:5]))
+
+        window_seconds = getattr(config, "MARKET_HEALTH_WINDOW_SECONDS", 300)
+        now = time.time()
+        stale_parts = []
+        for code, info in self.get_stale_quote_stats().items():
+            if now - info["_last_ts"] <= window_seconds * 6 and info["reject_count"] > 0:
+                max_age = info["max_age_seconds"]
+                age_txt = f"/最大{max_age:.1f}s" if max_age is not None else ""
+                stale_parts.append(f"{code}({info['reject_count']}次{age_txt})")
+        if stale_parts:
+            parts.append("单股停顿:" + ",".join(stale_parts[:5]))
+
         return "行情健康: " + " | ".join(parts)
 
     def _collect_events(self, source=None, purpose=None, stock_code=None):
@@ -180,8 +250,9 @@ class MarketDataHealthTracker:
                 "last_reason": None,
             }
 
-        total = len(events)
-        success_events = [event for event in events if event["ok"] and event["data_quality_ok"]]
+        scored_events = [event for event in events if event.get("affects_health", True)]
+        total = len(scored_events)
+        success_events = [event for event in scored_events if event["ok"] and event["data_quality_ok"]]
         success_count = len(success_events)
         failure_count = total - success_count
 
@@ -194,7 +265,7 @@ class MarketDataHealthTracker:
             last_success_at = None
 
         consecutive_failures = 0
-        for event in reversed(events):
+        for event in reversed(scored_events):
             if event["ok"] and event["data_quality_ok"]:
                 break
             consecutive_failures += 1
@@ -219,7 +290,7 @@ class MarketDataHealthTracker:
             }
 
         success_rate_score = 100 * success_count / total
-        quality_score = 100 * sum(1 for event in events if event["data_quality_ok"]) / total
+        quality_score = 100 * sum(1 for event in scored_events if event["data_quality_ok"]) / total
 
         if success_events:
             latency_score = max(0, 100 - (avg_latency / 30))
@@ -527,7 +598,7 @@ class DataManager:
         return self.market_health
 
     def _record_market_health(self, source, purpose, stock_code, ok, latency_ms=0,
-                              reason="", data_quality_ok=True):
+                              reason="", data_quality_ok=True, count_as_failure=True):
         self._get_market_health().record(
             source=source,
             purpose=purpose,
@@ -536,6 +607,7 @@ class DataManager:
             latency_ms=latency_ms,
             reason=reason,
             data_quality_ok=data_quality_ok,
+            count_as_failure=count_as_failure,
         )
 
     def get_market_health_snapshot(self):
@@ -2229,8 +2301,25 @@ class DataManager:
                     diagnostic = {}
                 diagnostic = diagnostic if isinstance(diagnostic, dict) else {}
                 reason = diagnostic.get("reason") or ("success" if valid else "unavailable")
-                self._record_market_health("QMT_IPC", "realtime", adjusted_code, valid,
-                                           reason=reason)
+                # 区分“通道/文件故障”与“传输正常但单股源报价未更新(如冷门股/封板/开盘切换)”：
+                # quotes.json 文件本身新鲜时，单股 quote_expired 仍严格拒单（返回 None），
+                # 但不计入通道级失败扣分，避免恢复后被 70 分门控二次误杀；同时单独累计停顿统计。
+                single_stock_stale = (
+                    not valid
+                    and reason == "quote_expired"
+                    and bool(diagnostic.get("exported_at"))
+                )
+                if single_stock_stale:
+                    self._get_market_health().record_stale_quote(
+                        adjusted_code,
+                        age_seconds=diagnostic.get("quote_age_seconds"),
+                        reason=reason,
+                    )
+                self._record_market_health(
+                    "QMT_IPC", "realtime", adjusted_code, valid,
+                    reason=reason,
+                    count_as_failure=not single_stock_stale,
+                )
                 return self._decorate_quote(tick, "QMT_IPC", "realtime", adjusted_code) if valid else None
 
             # 在交易时间内，优先使用实时数据管理器

@@ -957,6 +957,8 @@ class DatabaseManager:
         sell_trade_id = str(trade_data.get('trade_id') or '')
         sell_order_id = str(trade_data.get('order_id') or '') if trade_data.get('order_id') else None
         matched_at = trade_data.get('trade_time') or datetime.now().isoformat()
+        matched_volume_total = 0
+        matched_buy_amount_total = 0.0
 
         cursor.execute("""
             SELECT * FROM grid_lots
@@ -1006,6 +1008,8 @@ class DatabaseManager:
                 WHERE id=?
             """, (new_remaining, new_realized, new_status, lot['id']))
             remaining -= match_volume
+            matched_volume_total += match_volume
+            matched_buy_amount_total += buy_amount
 
         if remaining > 0:
             sell_amount = sell_price * remaining
@@ -1026,13 +1030,21 @@ class DatabaseManager:
                 matched_at
             ))
 
+        return {
+            'matched_volume': matched_volume_total,
+            'matched_buy_amount': matched_buy_amount_total,
+            'unmatched_volume': remaining,
+        }
+
     def _apply_grid_ledger(self, cursor, trade_data: dict):
         """根据成交方向更新真实网格账本。"""
         trade_type = str(trade_data.get('trade_type') or '').upper()
         if trade_type == 'BUY':
             self._record_grid_buy_lot(cursor, trade_data)
+            return None
         elif trade_type == 'SELL':
-            self._match_grid_sell_lots(cursor, trade_data)
+            return self._match_grid_sell_lots(cursor, trade_data)
+        return None
 
     def record_grid_trade_and_update_session(self, trade_data: dict, session_updates: dict,
                                              order_id: str = None, order_updates: dict = None) -> int:
@@ -1046,8 +1058,28 @@ class DatabaseManager:
                     trade_data['order_id'] = str(order_id)
                 grid_trade_id = self.record_grid_trade(trade_data)
 
-                self._apply_grid_ledger(cursor, trade_data)
-                self.update_grid_session(trade_data['session_id'], session_updates)
+                ledger_result = self._apply_grid_ledger(cursor, trade_data)
+                effective_updates = dict(session_updates) if session_updates else {}
+                # 卖出匹配到已有网格买入批次时，以未平仓买入批次成本(open_cost)同步
+                # current_investment，消除“卖出按成交额扣减把已实现利润多扣出投入”导致的
+                # 运行时与盘前账本重建口径漂移。无买入批次的底仓/兼容测试保持调用方口径。
+                if (str(trade_data.get('trade_type') or '').upper() == 'SELL'
+                        and isinstance(ledger_result, dict)
+                        and ledger_result.get('matched_volume', 0) > 0
+                        and 'current_investment' in effective_updates):
+                    summary = self._get_grid_ledger_summary_unlocked(cursor, trade_data['session_id'])
+                    open_cost = float(summary.get('open_cost') or 0.0)
+                    cursor.execute(
+                        "SELECT max_investment FROM grid_trading_sessions WHERE id=?",
+                        (trade_data['session_id'],)
+                    )
+                    session_row = cursor.fetchone()
+                    max_inv = float(session_row['max_investment'] or 0.0) if session_row else 0.0
+                    if max_inv > 0 and open_cost > max_inv:
+                        open_cost = max_inv
+                    effective_updates['current_investment'] = max(0.0, open_cost)
+
+                self.update_grid_session(trade_data['session_id'], effective_updates)
 
                 if order_id and order_updates:
                     self.update_grid_order(

@@ -210,14 +210,15 @@ class TestGridTradeFundManagement(unittest.TestCase):
         cursor.execute("SELECT volume FROM grid_trades WHERE session_id=1 AND trade_type='SELL'")
         sell_volume = cursor.fetchone()['volume']
 
-        # A-1修复：按实际卖出金额（trigger_price）回收，而非按成本价
-        # sell_signal['trigger_price'] = 10.5
-        recovered = sell_volume * 10.5
-        expected_investment = max(0, before_investment - recovered)
+        # 统一与 LIFO 账本 open_cost 口径：卖出匹配到买入批次时按买入成本释放占用，
+        # 不把已实现盈利(50元)多扣出投入，确保运行时与盘前账本重建完全一致。
+        ledger = self.db.get_grid_ledger_summary(session.id)
+        expected_investment = ledger['open_cost']
 
         self.assertAlmostEqual(session.current_investment, expected_investment, places=2)
+        self.assertAlmostEqual(session.current_investment, before_investment - sell_volume * 10.0, places=2)
 
-        print(f"[OK] 卖出{sell_volume}股, 按trigger_price回收={recovered:.2f}, 剩余投入={after_investment:.2f}")
+        print(f"[OK] 卖出{sell_volume}股, 按LIFO买入成本释放占用, 剩余投入={after_investment:.2f}")
 
     def test_reject_buy_when_limit_reached(self):
         """测试5: 达到限额后拒绝买入"""
