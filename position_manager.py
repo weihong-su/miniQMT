@@ -5343,11 +5343,24 @@ class PositionManager:
                                     reason == 'quote_expired'
                                     and getattr(config, 'is_session_transition_grace_period', lambda: False)()
                                 )
+                                # 文件本身新鲜、仅单股源时间静默（冷门股常态，价格未变则源时间不推进）：
+                                # 仍严格跳过信号检测，但降为 DEBUG，避免每分钟级 WARNING 刷屏；
+                                # 通道级/快照不可用等真实故障保持 WARNING。
+                                single_stock_silence = (
+                                    reason == 'quote_expired'
+                                    and bool(diagnostic.get('exported_at'))
+                                )
+                                quiet = in_transition_grace or single_stock_silence
+                                if in_transition_grace:
+                                    notice_key = f"ipc_quote_transition_grace:{stock_code}"
+                                elif single_stock_silence:
+                                    notice_key = f"ipc_quote_stale:{stock_code}"
+                                else:
+                                    notice_key = f"ipc_quote_unavailable:{stock_code}"
                                 log_throttled(
                                     logger,
-                                    logging.DEBUG if in_transition_grace else logging.WARNING,
-                                    (f"ipc_quote_transition_grace:{stock_code}"
-                                     if in_transition_grace else f"ipc_quote_unavailable:{stock_code}"),
+                                    logging.DEBUG if quiet else logging.WARNING,
+                                    notice_key,
                                     f"[IPC_QUOTE] {stock_code} {diagnostic.get('message', '行情不可用')}，跳过信号检测 "
                                     f"(reason={reason}, "
                                     f"quote_time={diagnostic.get('quote_asof')}, age={diagnostic.get('quote_age_seconds')}, "
@@ -5358,6 +5371,7 @@ class PositionManager:
                             continue
                         reset_log_throttle(f"ipc_quote_unavailable:{stock_code}")
                         reset_log_throttle(f"ipc_quote_transition_grace:{stock_code}")
+                        reset_log_throttle(f"ipc_quote_stale:{stock_code}")
 
                         current_price = float(latest_quote.get('lastPrice', 0))
                         if current_price <= 0:

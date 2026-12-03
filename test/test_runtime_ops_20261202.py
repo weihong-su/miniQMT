@@ -1,5 +1,6 @@
 """2026-12-02 运行日志审查优化回归测试（P1-1 ~ P3-2）。"""
 import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -333,6 +334,45 @@ class TestIpcStaleQuoteHealthIsolationAndGrace(unittest.TestCase):
                 log = harness._run(pm, 2)
             # 过渡期内走 DEBUG(10)，且仍严格跳过信号检测
             self.assertEqual(log.log.call_args.args[0], 10)
+            pm._detect_and_enqueue_dynamic_signal.assert_not_called()
+        finally:
+            harness.doCleanups()
+
+    def test_monitor_downgrades_single_stock_silence_to_debug(self):
+        """文件新鲜、仅单股源时间静默（冷门股常态）降为 DEBUG，仍严格跳过信号检测。"""
+        from test.test_ipc_full_chain import TestIpcRuntimeDiagnostics
+        harness = TestIpcRuntimeDiagnostics()
+        try:
+            pm = harness._manager()
+            pm.data_manager.get_latest_data.return_value = None
+            pm.data_manager.xt.get_quote_status.return_value = dict(
+                reason="quote_expired", message="报价来源时间过期",
+                quote_asof=1796264922000, quote_age_seconds=17.87, max_age_seconds=15.0,
+                exported_at="2026-12-03T10:28:59.844004",
+            )
+            with patch.object(config, "is_session_transition_grace_period", return_value=False):
+                log = harness._run(pm, 3)
+            self.assertEqual(log.log.call_args.args[0], logging.DEBUG)
+            self.assertIn("000001", str(log.log.call_args))
+            pm._detect_and_enqueue_dynamic_signal.assert_not_called()
+        finally:
+            harness.doCleanups()
+
+    def test_monitor_keeps_warning_when_snapshot_unavailable(self):
+        """quotes.json 不可用/快照失效是真实故障，必须保持 WARNING。"""
+        from test.test_ipc_full_chain import TestIpcRuntimeDiagnostics
+        harness = TestIpcRuntimeDiagnostics()
+        try:
+            pm = harness._manager()
+            pm.data_manager.get_latest_data.return_value = None
+            pm.data_manager.xt.get_quote_status.return_value = dict(
+                reason="snapshot_unavailable", message="IPC 行情快照不可用",
+                quote_asof=None, quote_age_seconds=None, max_age_seconds=None,
+                exported_at=None, detail="quotes.json 不可用",
+            )
+            with patch.object(config, "is_session_transition_grace_period", return_value=False):
+                log = harness._run(pm, 3)
+            self.assertEqual(log.log.call_args.args[0], logging.WARNING)
             pm._detect_and_enqueue_dynamic_signal.assert_not_called()
         finally:
             harness.doCleanups()
