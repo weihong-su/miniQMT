@@ -903,14 +903,14 @@ class QmtIpcTrader:
         return 'stock'
 
     def select_slippage(self, stock='600031', price=15.01, trader_type='buy'):
-        """滑点计算，与 easy_qmt_trader 一致。"""
+        """滑点计算，与 easy_qmt_trader 一致，按标的最小变动价位精度取整避免浮点尾数。"""
         if not price or price <= 0:
             return price
         data_type = self.select_data_type(stock)
+        precision = 3 if data_type in ('fund', 'bond') else 2
         slippage = self.slippage / 10 if data_type in ('fund', 'bond') else self.slippage
-        if trader_type in ('buy', _STOCK_BUY, 23):
-            return price + slippage
-        return price - slippage
+        adjusted = price + slippage if trader_type in ('buy', _STOCK_BUY, 23) else price - slippage
+        return round(adjusted, precision)
 
     def check_stock_is_av_buy(self, stock='128036', price=156.7, amount=10, hold_limit=100000):
         """检查资金是否够买入。"""

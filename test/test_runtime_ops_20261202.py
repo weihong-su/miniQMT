@@ -512,6 +512,14 @@ class TestSlippageRoundingAndHighestPriceLogDedup(unittest.TestCase):
         self.assertEqual(str(trader.select_slippage("603466.SH", 16.78, "buy")), "16.79")
         self.assertEqual(str(trader.select_slippage("510050.SH", 2.345, "buy")), "2.346")
 
+        # 实盘 IPC 实际走的 QmtIpcTrader.select_slippage 覆盖了基类实现，必须同样取整
+        from qmt_ipc_trader import QmtIpcTrader
+        ipc = QmtIpcTrader.__new__(QmtIpcTrader)
+        ipc.slippage = 0.01
+        self.assertEqual(str(ipc.select_slippage("603466.SH", 16.03, "buy")), "16.04")
+        self.assertEqual(str(ipc.select_slippage("603466.SH", 17.54, "sell")), "17.53")
+        self.assertEqual(str(ipc.select_slippage("510050.SH", 2.345, "buy")), "2.346")
+
     def test_update_position_logs_highest_price_change_once(self):
         pm = PositionManager.__new__(PositionManager)
         pm.memory_conn = sqlite3.connect(":memory:", check_same_thread=False)
