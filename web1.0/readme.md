@@ -1,6 +1,6 @@
 # web1.0 说明
 
-当前发布版本：**v3.9.7（2026-11-27）**，统一读取根目录 `release_version.json`。
+当前发布版本：**v3.9.8（2026-12-03）**，统一读取根目录 `release_version.json`。
 
 web1.0 是 miniQMT 当前的 Flask 直连监控界面，由 `web_server.py` 启动并托管 `web1.0/index.html`、`script.js`、`static/tailwind.min.css` 等静态资源。默认监听 `127.0.0.1:5000`；多账号启动时端口按账号顺序递增为 `5000`、`5001`、……
 

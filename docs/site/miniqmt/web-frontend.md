@@ -210,7 +210,7 @@ Tushare 明确日期区间内没有新增交易数据时可记为 `no_data` / `n
 
 ## 页面标题与发布版本
 
-当前版本为 **v3.9.7（2026-11-27）**。web1.0 和 web2.0 的页面标题都使用 `%MINIQMT_RELEASE_VERSION%` 占位符，真实发布版本统一来自项目根目录的 `release_version.json`。
+当前版本为 **v3.9.8（2026-12-03）**。web1.0 和 web2.0 的页面标题都使用 `%MINIQMT_RELEASE_VERSION%` 占位符，真实发布版本统一来自项目根目录的 `release_version.json`。
 
 - web1.0：`web_server.py` 返回 `web1.0/index.html` 时注入版本号，同时给 `script.js` 和本地 `static/tailwind.min.css` 添加基于 mtime 的缓存版本参数；升级后刷新页面可核对版本
 - web2.0：`web2.0/vite.config.ts` 在 Vite 构建阶段注入版本号，更新 `release_version.json` 后需要重新执行 `npm run build`

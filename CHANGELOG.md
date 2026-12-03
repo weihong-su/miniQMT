@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+## [3.9.8] - 2026-12-03
+
+本版完善网格 LIFO 资金占用一致性、大 QMT 执行器退避、IPC 单股停顿健康隔离与心跳独立展示、盘前快照等待、部署环境校验及 Agent 技能集。
+
+### Added
+
+- 新增 `skills/` 技能集与 `skills/miniqmt-toolkit/scripts/mqt.py` 运维工具（涵盖环境搭建、券商对接、运行控制、交易通道、变更升级、无人值守与 Web 网关），配套沙盒桩与单元测试。
+
 ### Fixed
 
 - 网格卖出匹配到 LIFO 买入批次时，在同一事务内以未平仓买入成本 `open_cost`（受 `max_investment` 上限保护）同步更新 `current_investment` 并回读至内存会话，消除运行时按卖出成交额扣减与盘前/重启账本重建之间的每日漂移；无买入批次的底仓卖出保持原降级口径。
@@ -14,6 +22,7 @@
 - 盘前步骤 `[9/10] 开盘快照` 在 IPC 实盘模式下检测到 `account.json` 早于 `09:25:00` 时，短暂轮询等待集合竞价后新快照（上限 35 秒且不越过盘前补偿窗口），减少跨定盘边界采样造成的开盘净值差额。
 - 零点日志清理自动跳过活动主日志文件（`LOG_CLEANUP_PROTECTED_NAMES` 与 `account_*.log`），仅清理历史轮转副本；Windows 文件占用降级为 `WARNING` 且保留完整路径与错误信息。
 - 统一 `easy_qmt_trader`、`_qmt_trader_base` 与 `QmtIpcTrader` 的 `select_slippage()` 精度取整（股票 2 位、基金/可转债 3 位），消除实盘委托浮点尾数；合并 `PositionManager.update_position()` 同次最高价变更的重复 INFO 日志。
+- 修复部署安装与环境检查问题，精简日志模块名并明确历史成交去重提示。
 
 ### Changed
 
@@ -22,7 +31,7 @@
 
 ### Documentation
 
-- 同步更新 IPC 指南、配置参考、无人值守运行、Web API、web1.0 说明、网格交易、部署手册、FAQ、开发指引与测试文档。
+- 同步更新 IPC 指南、配置参考、无人值守运行、Web API、web1.0 说明、web2.0 部署说明、网格交易、部署手册、FAQ、架构说明、快速入门、开发指引与测试文档。
 
 ### Tests
 
@@ -1236,7 +1245,8 @@
 - 模拟交易模式（无需 QMT 即可验证策略）
 - 回归测试框架基础设施
 
-[Unreleased]: https://github.com/weihong-su/miniQMT/compare/v3.9.7...HEAD
+[Unreleased]: https://github.com/weihong-su/miniQMT/compare/v3.9.8...HEAD
+[3.9.8]: https://github.com/weihong-su/miniQMT/compare/v3.9.7...v3.9.8
 [3.9.7]: https://github.com/weihong-su/miniQMT/compare/v3.9.6...v3.9.7
 [3.9.6]: https://github.com/weihong-su/miniQMT/compare/v3.9.5...v3.9.6
 [3.9.5]: https://github.com/weihong-su/miniQMT/compare/v3.9.4...v3.9.5
