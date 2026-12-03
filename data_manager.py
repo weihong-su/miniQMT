@@ -204,6 +204,10 @@ class MarketDataHealthTracker:
         if bad_stocks:
             parts.append("异常股票:" + ",".join(bad_stocks[:5]))
 
+        return "行情健康: " + " | ".join(parts)
+
+    def format_stale_quote_summary(self):
+        """格式化近期单股报价停顿摘要（供心跳单独成行显示，无停顿时返回空字符串）。"""
         window_seconds = getattr(config, "MARKET_HEALTH_WINDOW_SECONDS", 300)
         now = time.time()
         stale_parts = []
@@ -212,10 +216,9 @@ class MarketDataHealthTracker:
                 max_age = info["max_age_seconds"]
                 age_txt = f"/最大{max_age:.1f}s" if max_age is not None else ""
                 stale_parts.append(f"{code}({info['reject_count']}次{age_txt})")
-        if stale_parts:
-            parts.append("单股停顿:" + ",".join(stale_parts[:5]))
-
-        return "行情健康: " + " | ".join(parts)
+        if not stale_parts:
+            return ""
+        return "单股停顿: " + ", ".join(stale_parts[:5])
 
     def _collect_events(self, source=None, purpose=None, stock_code=None):
         stock_code = self._normalize_stock_code(stock_code) if stock_code else None
@@ -615,6 +618,9 @@ class DataManager:
 
     def format_market_health_summary(self):
         return self._get_market_health().format_summary()
+
+    def format_stale_quote_summary(self):
+        return self._get_market_health().format_stale_quote_summary()
 
     def is_quote_tradable(self, stock_code, quote):
         if quote and quote.get("_source") == "QMT_IPC" and quote.get("_tradable") is False:

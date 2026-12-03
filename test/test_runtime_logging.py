@@ -134,6 +134,62 @@ class TestRuntimeLogging(unittest.TestCase):
         self.assertTrue(_price_changed_at_display_precision(8.79, 8.80))
         self.assertTrue(_price_changed_at_display_precision(None, 8.79))
 
+    def test_heartbeat_logger_prints_stale_quotes_on_separate_line(self):
+        from datetime import datetime
+        from unittest.mock import Mock
+        import pandas as pd
+
+        fake_pm = types.SimpleNamespace(
+            get_all_positions=Mock(return_value=pd.DataFrame()),
+            get_account_info=Mock(return_value={"total_asset": 500000.0, "available": 280000.0}),
+            get_sync_status=Mock(return_value={"age_seconds": 1.5, "duration_seconds": 0.01}),
+            last_order_timeout_delay_seconds=0.0,
+            grid_manager=None,
+        )
+        fake_dm = types.SimpleNamespace(
+            format_market_health_summary=Mock(return_value="行情健康: QMT_IPC=healthy(100) | Tushare=idle"),
+            format_stale_quote_summary=Mock(return_value="单股停顿: 001306.SZ(42次/最大301.2s)"),
+        )
+        stop_calls = [0]
+
+        def fake_is_set():
+            return stop_calls[0] > 0
+
+        def fake_wait(_timeout):
+            stop_calls[0] += 1
+            return stop_calls[0] > 1
+
+        fake_stop = types.SimpleNamespace(is_set=fake_is_set, wait=fake_wait)
+        with patch.object(main, "stop_event", fake_stop), \
+             patch.object(main, "system_start_time", datetime.now()), \
+             patch.object(main, "get_position_manager", return_value=fake_pm), \
+             patch.object(main, "get_data_manager", return_value=fake_dm), \
+             patch.object(main, "_format_resource_line", return_value="   线程数:18"), \
+             patch.object(main, "logger") as mock_log:
+            main.heartbeat_logger()
+
+        info_lines = [str(c.args[0]) for c in mock_log.info.call_args_list if c.args]
+        health_idx = next(i for i, line in enumerate(info_lines) if "行情健康:" in line)
+        stale_idx = next(i for i, line in enumerate(info_lines) if "单股停顿:" in line)
+        self.assertEqual(stale_idx, health_idx + 1)
+        self.assertNotIn("单股停顿", info_lines[health_idx])
+        self.assertEqual(info_lines[stale_idx], "   单股停顿: 001306.SZ(42次/最大301.2s)")
+
+        # 无单股停顿时不额外打印该行
+        stop_calls[0] = 0
+        fake_dm.format_stale_quote_summary.return_value = ""
+        with patch.object(main, "stop_event", fake_stop), \
+             patch.object(main, "system_start_time", datetime.now()), \
+             patch.object(main, "get_position_manager", return_value=fake_pm), \
+             patch.object(main, "get_data_manager", return_value=fake_dm), \
+             patch.object(main, "_format_resource_line", return_value="   线程数:18"), \
+             patch.object(main, "logger") as mock_log2:
+            main.heartbeat_logger()
+
+        info_lines2 = [str(c.args[0]) for c in mock_log2.info.call_args_list if c.args]
+        self.assertTrue(any("行情健康:" in line for line in info_lines2))
+        self.assertFalse(any("单股停顿" in line for line in info_lines2))
+
 
 class TestLogThrottle(unittest.TestCase):
     """重复日志节流：持续性状态刷屏会喂大终端缓冲，2026-09-09 曾引发进程级故障。"""

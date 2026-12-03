@@ -186,13 +186,18 @@ flowchart TD
 | `QMT_IPC_QUOTE_INTERVAL_SECONDS` | `2.0` | 大 QMT 报价导出周期 |
 | `QMT_IPC_QUOTE_MAX_AGE_SECONDS` | `15.0` | 连续交易时段单股报价来源时间上限 |
 | `QMT_IPC_TIMESTAMP_FUTURE_TOLERANCE_SECONDS` | `5.0` | 来源时间允许的未来时钟偏差 |
-| `QMT_IPC_READ_RETRIES` | `2` | 瞬态共享 / 访问冲突的额外读取次数 |
-| `QMT_IPC_READ_RETRY_DELAY_SECONDS` | `0.02` | 额外读取等待秒数 |
+| `QMT_IPC_READ_RETRIES` | `5` | 瞬态共享 / 访问冲突的额外读取次数（线性退避 `delay × (attempt + 1)`，总窗口约 300ms） |
+| `QMT_IPC_READ_RETRY_DELAY_SECONDS` | `0.02` | 额外读取线性退避基数（秒） |
+| `QMT_IPC_SESSION_TRANSITION_GRACE_SECONDS` | `10.0` | 开盘 / 午盘切换过渡期（秒）：仍拒绝旧报价，但不计通道失败、日志降级 |
 | `QMT_IPC_RECONNECT_MAX_INTERVAL_SECONDS` | `300.0` | 完整重连失败的退避上限 |
 | `QMT_IPC_HEALTH_PROBE_INTERVAL_SECONDS` | `5.0` | 独立恢复探测间隔 |
 | `QMT_IPC_PREFLIGHT_LEAD_SECONDS` | `300.0` | 盘前同步前提前检查 IPC 就绪 |
 | `PREMARKET_SNAPSHOT_RETRY_SECONDS` | `15.0` | 仅在既定盘前补偿窗口内重试不完整快照 |
+| `PREMARKET_IPC_OPEN_SNAPSHOT_WAIT_SECONDS` | `35.0` | IPC 盘前开盘快照等待 `>=09:25` 账户快照的上限（秒） |
+| `PREMARKET_IPC_OPEN_SNAPSHOT_POLL_SECONDS` | `2.0` | IPC 盘前开盘快照等待轮询间隔（秒） |
 | `QMT_IPC_HEARTBEAT_INTERVAL_SEC` | `2.0`（大 QMT executor 环境变量） | `QMT_trade_executor.py` 独立心跳线程刷新间隔；不在主 `config.py`，需在运行大 QMT 脚本的环境中设置 |
+| `QMT_IPC_SNAPSHOT_FAIL_BACKOFF_THRESHOLD` | `3`（大 QMT executor 环境变量） | 单账号连续快照失败达到该次数后进入退避，避免未登录/失效账号拖慢主线程 |
+| `QMT_IPC_SNAPSHOT_FAIL_BACKOFF_SEC` | `300`（大 QMT executor 环境变量） | 连续快照失败后的退避冷却秒数 |
 | `QMT_IPC_LOG_MAX_BYTES` | `5242880` | 大QMT端单个日志文件大小上限；设为 `0` 表示关闭大小轮转 |
 | `QMT_IPC_LOG_BACKUP_COUNT` | `5` | 大QMT端每日日志轮转备份数量 |
 
@@ -451,6 +456,8 @@ miniQMT 内部统一使用 `000001.SZ` / `600036.SH` / `920118.BJ` 格式。用�
 
 评分综合成功率、平均延迟、最近成功时间和数据质量。持仓监控会调用 `data_manager.is_quote_tradable()`；当前默认严格模式会按分数和数据源限制拦截，若希望只观察不影响交易，可显式设置 `MARKET_HEALTH_OBSERVE_ONLY = True`。
 
+在 IPC 模式下，若 `quotes.json` 文件本身新鲜、仅单股源时间超过 `QMT_IPC_QUOTE_MAX_AGE_SECONDS`（冷门股无成交/盘口不动），仍严格跳过交易信号检测，但不计入 `QMT_IPC` 通道失败评分，并独立记录到 `stale_quotes` 统计（心跳独立行与 `/api/market/health` 均可见）。
+
 健康快照接口见 [Web API · 行情源健康](web-api.md#market-health)。
 
 ---
@@ -486,6 +493,7 @@ miniQMT 内部统一使用 `000001.SZ` / `600036.SH` / `920118.BJ` 格式。用�
 | `XQM_LOG_FILE` | `"logs/xqm_manager.log"` | XtQuantManager 批处理重定向日志路径 |
 | `XQM_LOG_MAX_SIZE` | `10 MB` | XtQuantManager 日志轮转阈值 |
 | `XQM_LOG_BACKUP_COUNT` | `5` | XtQuantManager 日志备份数量 |
+| `LOG_CLEANUP_PROTECTED_NAMES` | `("qmt_trading.log", "miniqmt_autobuy.log", "xqm_manager.log")` | 定时日志清理受保护的活动主日志文件名（连同 `account_*.log` 一并跳过，仅清理历史轮转副本；文件占用降级为 WARNING 并保留完整路径与异常） |
 
 主交易日志 `logs/qmt_trading.log` 仍由 `logger.py` 的 `RotatingFileHandler` 管理；上述 `XQM_LOG_*` 只处理 `xqm_manager.bat` / 独立网关进程追加写入的普通日志文件。
 

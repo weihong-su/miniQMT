@@ -45,7 +45,7 @@ miniQMT 提供 RESTful API。Flask 直连模式暴露完整 web1.0 API；xtquant
 |------|------|------|--------|
 | GET | `/api/connection/status` | QMT 连接状态 | ✅ 完整 |
 | GET | `/api/status` | 系统运行状态总览 | ✅ 完整 |
-| GET | `/api/market/health` | 行情源健康评分内存快照（xtdata/Mootdx 成功率、延迟、新鲜度、数据质量） | ❌ |
+| GET | `/api/market/health` | 行情源健康评分内存快照（xtdata/QMT_IPC/Tushare/Mootdx 成功率、延迟、新鲜度、数据质量及 IPC 单股停顿统计 `stale_quotes`） | ❌ |
 | GET | `/api/macd/advice` | MACD 操盘建议（底仓/网格方向 + 迷你全景图） | ✅ 完整 |
 | GET | `/api/debug/status` | 详细调试状态 | ❌ |
 | GET | `/api/accounts` | 列出已注册账号（供前端账号发现）🔑 需 Token ——**仅网关提供**，Flask 直连无此端点 | ✅ 完整 |
@@ -112,6 +112,15 @@ IPC 实盘模式返回下列结构，其他模式下 `ipc` 可为空：
         "failure_count": 0
       }
     },
+    "stale_quotes": {
+      "001306.SZ": {
+        "reject_count": 42,
+        "max_age_seconds": 301.2,
+        "last_age_seconds": 16.8,
+        "last_reason": "quote_expired",
+        "last_seen_at": "2026-12-03 10:28:59"
+      }
+    },
     "trading": {
       "min_score": 70,
       "allow_mootdx": false
@@ -120,6 +129,8 @@ IPC 实盘模式返回下列结构，其他模式下 `ipc` 可为空：
   "timestamp": "2026-06-27 10:30:00"
 }
 ```
+
+`stale_quotes` 独立记录 IPC 模式下「`quotes.json` 文件本身新鲜、仅单股源时间超过 15 秒」的真实拦截次数与最大停顿年龄（冷门股无成交或盘口不动场景）。此类单股静默仍严格拒绝参与交易信号检测，但不计入 `QMT_IPC` 通道失败评分，避免恢复后被 70 分门控误拦；`snapshot_unavailable` 等通道或文件故障仍计入失败评分。心跳日志将近期单股停顿单独成行展示。
 
 !!! note "网关能力边界"
     该接口目前由 Flask 直连模式提供；xtquant_manager 网关的 `/api/v1/health` 是网关账号连接健康，不等同于 miniQMT 的行情源健康评分。

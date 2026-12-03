@@ -105,12 +105,17 @@ C:\QuantIPC\
 | `QMT_IPC_SNAPSHOT_MAX_AGE_SECONDS` | 90 秒 | 账户来源时间上限 |
 | `QMT_IPC_QUOTE_MAX_AGE_SECONDS` | 15 秒 | 连续交易时段单股报价来源时间上限 |
 | `QMT_IPC_TIMESTAMP_FUTURE_TOLERANCE_SECONDS` | 5 秒 | 允许的未来时钟偏差 |
-| `QMT_IPC_READ_RETRIES` | 2 | 瞬态共享 / 访问冲突的额外读取次数 |
-| `QMT_IPC_READ_RETRY_DELAY_SECONDS` | 0.02 秒 | 额外读取间隔 |
+| `QMT_IPC_READ_RETRIES` | 5 | 瞬态共享 / 访问冲突的额外读取次数（线性退避 `delay × (attempt + 1)`，总窗口约 300ms） |
+| `QMT_IPC_READ_RETRY_DELAY_SECONDS` | 0.02 秒 | 额外读取退避基数 |
+| `QMT_IPC_SESSION_TRANSITION_GRACE_SECONDS` | 10 秒 | 开盘 / 午盘切换过渡期：仍拒绝旧报价，但不计通道失败、日志降级 |
+| `PREMARKET_IPC_OPEN_SNAPSHOT_WAIT_SECONDS` | 35 秒 | 盘前开盘快照等待 `>=09:25` 账户快照的上限 |
+| `PREMARKET_IPC_OPEN_SNAPSHOT_POLL_SECONDS` | 2 秒 | 等待集合竞价后账户快照的轮询间隔 |
 | `QMT_IPC_RECONNECT_MAX_INTERVAL_SECONDS` | 300 秒 | 完整重连失败的退避上限 |
 | `QMT_IPC_HEALTH_PROBE_INTERVAL_SECONDS` | 5 秒 | 独立恢复探测间隔 |
 
 消费端重试成功后仍重新校验账号、格式和来源时间；解析错误与错误账号不会被当成临时冲突放行。单轮就绪诊断复用已读取快照，不用长期缓存制造新鲜时间。
+
+生产端 `QMT_trade_executor.py` 对同一账号连续快照失败（默认 `QMT_IPC_SNAPSHOT_FAIL_BACKOFF_THRESHOLD=3` 次）自动进入退避冷却（默认 `QMT_IPC_SNAPSHOT_FAIL_BACKOFF_SEC=300` 秒），并缓存首次成功的 VBA 大小写查询形态，防止未登录/失效账号在 QMT 主线程反复阻塞；恢复成功后自动清零计数。
 
 `GET /api/connection/status` 的 `ipc` 分别返回 `heartbeat`、`account`、`quotes.stocks`、`producer`、`ready` 与 `trading_ready`。后两者含义不同：
 
@@ -118,6 +123,7 @@ C:\QuantIPC\
 - `trading_ready`：连续交易时段内，配置股票池的报价可用于交易判断。
 - 午休、收盘允许 `ready=true` 且 `trading_ready=false`，并标注参考行情。
 - 新心跳或新文件时间不能替代账户及单股来源时间；来源停留超过 15 秒的报价仍会在交易时段被拒绝。
+- 当 `quotes.json` 文件本身新鲜、仅单股源时间静默（冷门股无成交/盘口不动）时，仍严格跳过信号检测，但不计入 `QMT_IPC` 通道健康失败扣分、监控日志降为 `DEBUG`，同时在 `/api/market/health` 的 `stale_quotes` 与心跳独立「单股停顿」行中累计真实拦截次数和最大停顿年龄；`snapshot_unavailable` 等通道/文件故障继续保持 `WARNING` 并计入失败评分。
 
 ## 回执、启动与跨日恢复
 
@@ -140,6 +146,7 @@ IPC 行情适配器不调用本地 xtdata 历史下载。标准历史链为 Tush
 1. 对照两端账号、根目录、主进程 PID、`code_id` 与 `producer.version`，确认运行的是本次代码。
 2. 查看心跳，再看生产端 `last_main_tick_at` 和账户 / 报价的 `last_success_at`，定位主循环停顿或导出失败。
 3. 查看账户来源时间和数量字段；只凭空持仓、零金额或新文件时间不能判断清仓、断连或恢复。
-4. 查看各股报价来源时间及拒绝原因；不通过放宽时效阈值消除来源停顿。
-5. 查看 pending / processing / done 和撤单终态；未知提交先核对券商与回执，不手写第二笔相同指令。
-6. 如果旧版本出现缺少 `pending_orders_lock` / `callback_refresh_lock` 的启动错误，更新 miniQMT 的启动时序修正后，在维护窗口重启核对。
+4. 查看各股报价来源时间及拒绝原因；不通过放宽时效阈值消除来源停顿。冷门股单股静默可在心跳「单股停顿」行与 `/api/market/health` 的 `stale_quotes` 中核对。
+5. 若生产端日志持续报 `account query returned another account`，先在大 QMT 中彻底停止模型交易，核对模型绑定的实盘资金账号与 `config.json` 的 `account_id` 一致后再重新编译、保存并启动。
+6. 查看 pending / processing / done 和撤单终态；未知提交先核对券商与回执，不手写第二笔相同指令。
+7. 如果旧版本出现缺少 `pending_orders_lock` / `callback_refresh_lock` 的启动错误，更新 miniQMT 的启动时序修正后，在维护窗口重启核对。

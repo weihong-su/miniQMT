@@ -286,10 +286,15 @@ class TestIpcStaleQuoteHealthIsolationAndGrace(unittest.TestCase):
         stale = snap["stale_quotes"]["001306.SZ"]
         self.assertEqual(stale["reject_count"], 5)
         self.assertGreaterEqual(stale["max_age_seconds"], 25.0)
-        # 心跳摘要可见单股停顿
+        # 心跳摘要：行情健康与单股停顿拆分为独立行，避免行情健康一行过长
         summary = dm.market_health.format_summary()
         self.assertIn("QMT_IPC=healthy(100)", summary)
-        self.assertIn("单股停顿:001306.SZ(5次", summary)
+        self.assertNotIn("单股停顿", summary)
+        stale_summary = dm.format_stale_quote_summary()
+        self.assertIn("单股停顿: 001306.SZ(5次", stale_summary)
+
+        empty_tracker = dm_mod.MarketDataHealthTracker()
+        self.assertEqual(empty_tracker.format_stale_quote_summary(), "")
 
     def test_snapshot_unavailable_still_counts_as_channel_failure(self):
         tmp = tempfile.mkdtemp(prefix="ipc_unavail_")

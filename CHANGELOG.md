@@ -6,6 +6,29 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- 网格卖出匹配到 LIFO 买入批次时，在同一事务内以未平仓买入成本 `open_cost`（受 `max_investment` 上限保护）同步更新 `current_investment` 并回读至内存会话，消除运行时按卖出成交额扣减与盘前/重启账本重建之间的每日漂移；无买入批次的底仓卖出保持原降级口径。
+- 大 QMT 执行器 `QMT_trade_executor.py`（`2026.12.02.1`）对单账号连续快照失败（默认 3 次）增加退避冷却（默认 300 秒）并缓存首次成功的 VBA 大小写查询形态，防止未登录或废弃账号在 QMT 主线程反复阻塞；保持纯 ASCII 兼容 QMT GBK 编辑器。
+- IPC 快照读取瞬态 `PermissionError` / `WinError 32/33` 升级为 5 次线性退避重试（基数 20ms，总窗口约 300ms），与生产端原子替换退避对称；持续冲突或来源过期仍严格拒绝。
+- 盘前步骤 `[9/10] 开盘快照` 在 IPC 实盘模式下检测到 `account.json` 早于 `09:25:00` 时，短暂轮询等待集合竞价后新快照（上限 35 秒且不越过盘前补偿窗口），减少跨定盘边界采样造成的开盘净值差额。
+- 零点日志清理自动跳过活动主日志文件（`LOG_CLEANUP_PROTECTED_NAMES` 与 `account_*.log`），仅清理历史轮转副本；Windows 文件占用降级为 `WARNING` 且保留完整路径与错误信息。
+- 统一 `easy_qmt_trader`、`_qmt_trader_base` 与 `QmtIpcTrader` 的 `select_slippage()` 精度取整（股票 2 位、基金/可转债 3 位），消除实盘委托浮点尾数；合并 `PositionManager.update_position()` 同次最高价变更的重复 INFO 日志。
+
+### Changed
+
+- IPC 模式下 `quotes.json` 文件本身新鲜、仅单股源时间超过 15 秒（冷门股无成交/盘口不动）时，仍严格跳过信号检测，但不计入 `QMT_IPC` 通道健康失败评分；监控日志降为 `DEBUG`（含开盘/午盘 10 秒过渡期降噪），真实拦截次数与最大停顿年龄独立记录到 `/api/market/health` 的 `stale_quotes`。
+- 心跳报文将「单股停顿」拆分为独立行（紧随「行情健康」行之后，无停顿时不打印），避免「行情健康」一行过长。
+
+### Documentation
+
+- 同步更新 IPC 指南、配置参考、无人值守运行、Web API、web1.0 说明、网格交易、部署手册、FAQ、开发指引与测试文档。
+
+### Tests
+
+- 2026-12-03 使用 Anaconda `python39`，在虚拟账户、模拟模式的独立源码副本执行 `--all-with-fast`：**39 组、180 次模块执行、4188 次用例执行，全部通过、0 失败、0 错误、0 跳过，成功率 100%**，耗时 1224.16 秒。统计含 fast 重复覆盖。
+- 新增 `test/test_runtime_ops_20261202.py`（网格账本零漂移、大 QMT 退避、IPC 线性退避、单股停顿隔离、盘前快照等待、日志清理保护、滑点取整与心跳单股停顿独立行）并纳入 `priority_optimization` 与 `fast` 组。
+
 ## [3.9.7] - 2026-11-27
 
 本版完善大 QMT 文件 IPC、启动回报处理、跨日账本、自动买入预占与 Web 状态说明。

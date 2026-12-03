@@ -71,7 +71,7 @@ web1.0 是 miniQMT 当前的 Flask 直连监控界面，由 `web_server.py` 启�
 
 ### IPC 连接与参考行情
 
-`GET /api/connection/status` 的 `ipc` 含心跳、账户、各股报价与 `producer` 导出诊断。`ready` 和 `trading_ready` 分别表示数据链路及交易时段就绪；午休或收盘允许前者为 `true`、后者为 `false`。来源时间超过限制的报价在连续交易时段仍会被拒绝。
+`GET /api/connection/status` 的 `ipc` 含心跳、账户、各股报价与 `producer` 导出诊断。`ready` 和 `trading_ready` 分别表示数据链路及交易时段就绪；午休或收盘允许前者为 `true`、后者为 `false`。来源时间超过限制的报价在连续交易时段仍会被拒绝；其中 `quotes.json` 本身新鲜、仅单股源时间静默（冷门股无成交/盘口不动）不扣减 `QMT_IPC` 通道健康评分，真实拦截次数与最大停顿年龄可通过 `GET /api/market/health` 的 `stale_quotes` 与后台心跳独立「单股停顿」行核对。
 
 ### MACD 建议与网格预算
 

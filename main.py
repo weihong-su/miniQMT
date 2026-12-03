@@ -399,8 +399,12 @@ def heartbeat_logger():
                 asset_str = f"获取失败:{str(e)[:20]}"
 
             # 输出心跳日志
+            stale_quote_str = ""
             try:
-                market_health_str = get_data_manager().format_market_health_summary()
+                dm = get_data_manager()
+                market_health_str = dm.format_market_health_summary()
+                if hasattr(dm, "format_stale_quote_summary"):
+                    stale_quote_str = dm.format_stale_quote_summary() or ""
             except Exception as e:
                 market_health_str = f"行情健康: 获取失败:{str(e)[:20]}"
 
@@ -424,6 +428,8 @@ def heartbeat_logger():
                         f"耗时={sync_duration_text}秒，"
                         f"延迟={position_manager.last_order_timeout_delay_seconds:.2f}秒")
             logger.info(f"   {market_health_str}")
+            if stale_quote_str:
+                logger.info(f"   {stale_quote_str}")
             logger.info("=" * 50)
 
         except Exception as e:

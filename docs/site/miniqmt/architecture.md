@@ -119,10 +119,11 @@ xtquant_manager/       # XtQuantManager HTTP 网关（可选）
 
 ## 行情源健康评分
 
-`data_manager.py` 内置 `MarketDataHealthTracker`，对 xtdata/Mootdx 的实时行情请求做轻量内存评分：
+`data_manager.py` 内置 `MarketDataHealthTracker`，对 xtdata/QMT_IPC/Mootdx 的实时行情请求做轻量内存评分：
 
 - 记录成功/失败、原因、延迟、数据质量和最近成功时间
 - 按 5 分钟窗口计算 `healthy` / `degraded` / `unstable` / `down`
+- IPC 模式下隔离单股源时间静默（`quotes.json` 文件新鲜、仅单股 `quote_expired`）：不计入通道失败评分，独立累计拦截次数与最大停顿年龄并在心跳独立「单股停顿」行与 `stale_quotes` 中展示
 - 快照通过 Flask `GET /api/market/health` 暴露
 - 不落库，系统重启后样本清空
 - 默认 `MARKET_HEALTH_OBSERVE_ONLY = False`，由 `data_manager.is_quote_tradable()` 参与持仓监控信号检测；如需只观察不拦截，可显式改为 `True`

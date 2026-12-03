@@ -248,7 +248,8 @@ Get-Content logs/qmt_trading.log -Wait  # Windows PowerShell
 - 跨日补账按实际成交日期、账号、委托、证券及方向隔离；清理 `ORDER_*` 占位流水也必须使用实际成交日。网格聚合行与真实分笔通过 `fill_ids` 核对，不能把已记账网格重复补成 external。
 - 资产公式为可用资金 + 冻结资金 + 持仓市值；资产与估值偏差只告警，不断连、不反推可用现金。
 - 实盘内部自动买入独立核对单股全持仓及在途预占；未知提交不重发，已成但持仓未同步时保留数量核对基准。
-- 新增回归：`test/test_ipc_startup_race.py`、`test/test_runtime_ops_20261126.py`、`test/test_runtime_ops_20261127.py`。说明见 [IPC 指南](docs/site/miniqmt/qmt-ipc-fallback.md)。
+- 新增回归：`test/test_ipc_startup_race.py`、`test/test_runtime_ops_20261126.py`、`test/test_runtime_ops_20261127.py`、`test/test_runtime_ops_20261202.py`。说明见 [IPC 指南](docs/site/miniqmt/qmt-ipc-fallback.md)。
+- 运行时加固（2026-12-02~03）：网格卖出匹配到买入批次时以 LIFO `open_cost` 同步 `current_investment`（消除与盘前重建漂移）；大 QMT 执行器连续快照失败自动退避并记忆 VBA 大小写；IPC 读取瞬态冲突 5 次线性退避；单股源时间静默（文件新鲜）不扣通道分、日志降 DEBUG 且心跳独立「单股停顿」行展示；盘前开盘快照等待 `>=09:25` 账户快照；日志清理保护活动主日志；三端 `select_slippage()` 按标的精度取整。
 
 ### 关键设计原则
 
@@ -982,9 +983,9 @@ thread_monitor.get_status()
 | `grid_pause_after_full_exit` | critical | 全仓止盈或止损成交后的同股网格暂停 |
 | `positions_cache` | critical | 持仓缓存失效、版本触发与假空窗口防护 |
 | `settlement_export` | critical | 交割单、快照、净值、手续费及券商导入导出 |
-| `fast` | critical | 快速验证子集（当前配置 59 次模块执行、1507 次用例执行） |
+| `fast` | critical | 快速验证子集（当前配置 60 次模块执行、1541 次用例执行） |
 
-**测试统计（当前配置）**：当前回归配置包含 39 个测试组（含 `fast`）。v3.9.7 发布前于 2026-11-27 使用 Anaconda `python39` 在隔离源码副本执行 `--all-with-fast`：**39 组、178 次模块执行、4121 次用例执行全部通过，0 失败、0 错误、0 跳过，成功率 100%**。次数包含 fast 与专项组的重复覆盖，不等同于源代码行覆盖率。
+**测试统计（当前配置）**：当前回归配置包含 39 个测试组（含 `fast`）。最近一次完整回归于 2026-12-03 使用 Anaconda `python39` 在隔离源码副本执行 `--all-with-fast`：**39 组、180 次模块执行、4188 次用例执行全部通过，0 失败、0 错误、0 跳过，成功率 100%**，耗时 1224.16 秒。次数包含 fast 与专项组的重复覆盖，不等同于源代码行覆盖率。
 
 ### 编写新测试的规范
 

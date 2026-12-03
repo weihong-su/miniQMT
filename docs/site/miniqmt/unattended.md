@@ -129,11 +129,12 @@ if not config.is_trade_time():
 
 每 30 分钟输出一次系统运行状态（`ENABLE_HEARTBEAT_LOG = True`），包含：
 
-- 各线程存活状态
-- 持仓数量和总市值
-- 最近的交易活动
-- QMT 连接状态
+- 运行时长、运行模式、无人值守总开关、自动止盈与自动网格状态、活跃网格会话数
+- 持仓数量、总资产/可用资金及受限持仓数量
 - **进程资源占用**：`线程数:18(OS 104) | 句柄:1037 | 内存:RSS 195MB / VMS 182MB`
+- 内存→SQLite 持久化新鲜度与委托超时检查延迟
+- **行情健康**：`行情健康: QMT_IPC=healthy(100) | Tushare=idle`
+- **单股停顿**（仅近期存在单股源时间静默时单独成行输出，避免拉长「行情健康」行）：`单股停顿: 001306.SZ(42次/最大301.2s)`
 
 ### 怎么读资源指标  [v3.9.1]
 
@@ -204,6 +205,8 @@ if not config.is_trade_time():
 
 每日 9:25 自动重新初始化 xtquant 连接（`ENABLE_PREMARKET_XTQUANT_REINIT = True`），确保交易日开盘前连接就绪。
 
+在 IPC 实盘模式下，步骤 `[9/10] 开盘快照` 拍快照前若发现 `account.json` 时间戳早于 `09:25:00`，会按 `PREMARKET_IPC_OPEN_SNAPSHOT_POLL_SECONDS`（默认 2 秒）短暂轮询等待集合竞价定盘后的新快照（上限 `PREMARKET_IPC_OPEN_SNAPSHOT_WAIT_SECONDS = 35` 秒且不越过盘前补偿窗口），减少跨定盘边界采样带来的开盘净值差额；超时后告警并继续按当前快照落库。
+
 ---
 
 ## 数据库维护与运行产物保留 {#runtime-retention}
@@ -227,7 +230,7 @@ if not config.is_trade_time():
 
 测试产物仅处理配置白名单前缀的任务目录，要求存在合法 `full_regression.exitcode` 且未发现存活 PID。运行中、完成状态不明或包含链接的目录受到保护；源码工作副本先保存复现证据，原始 `source.zip` 保留供人工核实。该规则不会递归清空所有 `logs/` 子目录。
 
-主日志按 10 MiB 大小轮转，保留 5 份备份；账号启动模式写入 `logs/account_<账号>.log`。顶层日志过期清理默认按文件修改时间保留 30 天，不逐条裁剪持续更新的日志。XtQuantManager 普通重定向日志另按 `XQM_LOG_*` 轮转。
+主日志按 10 MiB 大小轮转，保留 5 份备份；账号启动模式写入 `logs/account_<账号>.log`。顶层日志过期清理默认按文件修改时间保留 30 天，自动跳过活动主日志文件（`LOG_CLEANUP_PROTECTED_NAMES` 与 `account_*.log`），仅清理历史轮转副本；遇到 Windows 文件占用（`WinError 32/33`）时降级为 `WARNING` 并保留完整路径与错误信息。XtQuantManager 普通重定向日志另按 `XQM_LOG_*` 轮转。
 
 ### 手动预览与清理
 
