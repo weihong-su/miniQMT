@@ -71,7 +71,11 @@ if not exist "%WORK_DIR%\account_config.json" (
     pause
 )
 
-"%PYTHON_EXE%" "%LAUNCHER%" menu
+if "%~1"=="" (
+    "%PYTHON_EXE%" "%LAUNCHER%" menu
+) else (
+    "%PYTHON_EXE%" "%LAUNCHER%" %*
+)
 exit /b %ERRORLEVEL%
 
 :ReadConfig

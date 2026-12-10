@@ -52,6 +52,28 @@ python -m autobuy.app --once --simulate
 
 ---
 
+## 尾盘选股与买入控制
+
+通过 `miniqmt.bat` → **[2] 服务管理 → [w] 尾盘选股与买入控制**，
+可以配置参数、预热缓存、模拟或实盘启动、停止、查看状态和日志。
+
+配置页支持时点和窗口、Top-N、行业及账户持仓上限、严格／平衡公式、
+共振范围、指数门禁、创业板／科创板权限、防重天数、线程数和超时。
+默认值与校验规则集中在根 `config.py`，菜单保存到项目 `.env`，
+环境变量优先；修改后需重启相关服务。
+
+尾盘策略与原候选池复用自动买入进程，默认仍为原候选池策略。
+首次启用前先预热；模拟启动和预热不提交买单。选择实盘启动后，
+服务端仍会核对目标账号、实盘模式、自动操作和买入开关、信号有效期、
+持仓与在途单，并复用已有执行器的资金预占。
+
+```bat
+miniqmt.bat sector-autobuy
+miniqmt.bat sector-autobuy-start --simulate
+miniqmt.bat sector-autobuy-prewarm
+miniqmt.bat autobuy-stop
+```
+
 ## 配置文件
 
 配置文件位于 `autobuy/miniqmt_autobuy.cfg`，INI 格式，修改后需重启 autobuy 进程。

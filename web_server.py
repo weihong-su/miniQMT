@@ -783,6 +783,7 @@ def get_trade_records():
                 'manual_simu': '模卖',
                 'external': '外部',
                 'default': '默认',
+                'sector_pullback': '尾盘',
                 'reorder_take_profit_half': '浮盈',
                 'reorder_take_profit_full': '止盈',
                 'reorder_stop_loss': '止损',
@@ -1660,6 +1661,15 @@ def execute_buy():
         success_count = 0
         blocked_stocks = []
         for stock_code in selected_stocks:
+            if buy_data.get('automatic_source') == 'sector_pullback':
+                from autobuy.sector.execution import execute_sector_buy
+                order_id = execute_sector_buy(
+                    stock_code, buy_data, get_position_manager_instance(), trading_executor)
+                if order_id:
+                    success_count += 1
+                else:
+                    blocked_stocks.append(stock_code)
+                continue
             if request.headers.get('X-Automatic-Trade') == '1' and config.ENABLE_DYNAMIC_STOP_PROFIT:
                 position = get_position_manager_instance().get_position(stock_code)
                 quote = data_manager.get_latest_data(stock_code)

@@ -176,3 +176,73 @@ python -m autobuy.app --simulate            # 持续调度试跑
 - **依赖 web_server 在线**:autobuy 仅"下单"走 HTTP,需对应账号 web 服务运行
 - **换手率单位**:`volume_unit_multiplier` 默认 100(假设 volume 单位为手),若数据源 volume 已是股需改为 1
 - **科创板/创业板**:候选含 688/300/301,需账户对应交易权限;688 最小 200 股。无权限/不足时由 QMT 拒单并记日志,不影响流程
+
+## 尾盘板块共振策略
+
+新增策略 `sector_pullback` 在同一个自动买入进程内运行，复用启停菜单、
+Web 鉴权和交易执行器。默认仍使用原候选池策略，尾盘策略默认模拟运行。
+
+```powershell
+# 首次启用前预热历史缓存；只取行情，不需要 Web 服务
+python -m autobuy.app --strategy sector_pullback --prewarm
+
+# 常驻等待交易日 14:30 触发，模拟模式不发送买入 POST
+python -m autobuy.app --strategy sector_pullback --simulate
+
+# 仅在配置的尾盘窗口内立即执行一轮
+python -m autobuy.app --strategy sector_pullback --once --simulate
+```
+
+参数统一在根目录 `config.py` 的 `SECTOR_AUTOBUY_CONFIG` 中设置：
+默认 14:30 触发、15 分钟窗口、Top-3、每轮同行业最多 1 只；
+保留严格版／平衡版 MA20 回踩、板块共振和盘中成交量投影。
+沪深市场使用已有 Mootdx 依赖，自动下载并缓存通达信行业映射，
+不依赖 StockDataMaster；北交所扫描暂不支持。
+
+缓存位于 `<DATA_DIR>/sector_autobuy/`。首次预热较慢，可根据输出的
+`timed_out` 和 `valid_stocks` 检查完成情况；超时结果不参与自动买入。
+日线缓存与实时快照均按“股”计量，盘中未完成日线不写为完整历史。
+
+打开 `miniqmt.bat` → **[2] 服务管理 → [w] 尾盘选股与买入控制**：
+[1] 配置参数、[2] 预热缓存、[3] 模拟启动、[4] 实盘启动、
+[5] 停止、[6] 状态、[7] 日志。预热与自动买入共用进程锁，
+已有自动买入运行时不会再启动第二个任务。
+
+配置页可修改默认策略、尾盘时点与窗口、Top-N、行业与账户持仓上限、
+个股／板块公式、共振范围、大盘门禁、创业板／科创板权限、防重天数、
+线程数及超时。输入先按根 `config.py` 的规则校验，再保存至项目 `.env`；
+其他配置与 Token 保留。默认策略仍为原候选池。
+
+`miniqmt.bat` 也支持直接转发命令：
+
+```bat
+miniqmt.bat sector-autobuy
+miniqmt.bat autobuy-config
+miniqmt.bat sector-autobuy-prewarm
+miniqmt.bat sector-autobuy-start --simulate
+miniqmt.bat autobuy-stop
+```
+
+选择尾盘“实盘启动”会显式设置子进程的实盘意图；选择“模拟启动”
+或“缓存预热”则强制模拟，避免启动文案与配置模式不一致。
+目标主程序的实盘模式、自动操作总开关和买入开关仍须满足执行条件。
+手动运行 `autobuy.app` 仍默认模拟，不因控制台选择而改写其安全默认值。
+
+手动 CLI 启动时可通过
+`MINIQMT_AUTOBUY_BASE_URL` 指定目标账号的 Flask 端口，Token 复用
+`QMT_API_TOKEN`。一个进程只执行一种选股策略。
+
+手动 CLI 的实盘启用条件：设置 `SECTOR_AUTOBUY_SIMULATION_MODE=false` 后重启自动买入，
+目标主程序处于实盘模式，并开启 `ENABLE_AUTO_OPERATION` 与
+`ENABLE_ALLOW_BUY`。单笔金额仍使用目标主程序的 `POSITION_UNIT`；
+尾盘请求经过 `validate_trading_signal()` 后进入自动买入资金预占路径。
+`ENABLE_AUTO_TRADING` 继续控制原动态止盈止损等策略。
+
+持仓、委托或账号状态异常时不下单；每次提交前重新核对账号和开关。
+`data/autobuy.db` 中新增 `sector_runs`、`sector_attempts`，按账号、
+交易日、触发时段和模拟模式隔离；原 `decision_log` 保存评分与跳过原因。
+同一时段重启不会补买，模拟记录不影响实盘去重。HTTP 超时或响应不完整
+记为 `unknown`，停止后续提交，并持续拦截该股，须先人工核对真实委托。
+`submitted` 表示请求提交成功，成交与止盈止损由主程序继续管理。
+
+回归测试：`python test/run_integration_regression_tests.py --group autobuy`。

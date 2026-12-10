@@ -1581,6 +1581,128 @@ AUTOBUY_LOG    = PROJECT_ROOT / "logs" / "miniqmt_autobuy.log"
 AUTOBUY_STATUS = PROJECT_ROOT / "data" / ".autobuy_status.json"
 
 
+
+def _autobuy_environment():
+    """按环境变量优先于项目 .env 的规则构造子进程配置。"""
+    import config
+    env = os.environ.copy()
+    for key in ("MINIQMT_AUTOBUY_STRATEGY", "QMT_API_TOKEN", *config.SECTOR_AUTOBUY_ENV_FIELDS):
+        value = _env_value(key)
+        if value:
+            env[key] = value
+        else:
+            env.pop(key, None)
+    return env
+
+
+def _sector_config(environ=None):
+    import config
+    from autobuy.sector.config import AppConfig
+    env = _autobuy_environment() if environ is None else environ
+    return AppConfig(config.get_sector_autobuy_config(env))
+
+
+def _save_sector_config(key, value):
+    """先校验整套配置，校验通过后才保存用户输入。"""
+    import config
+    allowed = {"MINIQMT_AUTOBUY_STRATEGY", *config.SECTOR_AUTOBUY_ENV_FIELDS}
+    value = str(value).strip()
+    if key not in allowed or not value or "\n" in value or "\r" in value:
+        raise ValueError("配置项或输入值无效")
+    env = _autobuy_environment()
+    env[key] = value
+    if env.get("MINIQMT_AUTOBUY_STRATEGY", "candidate_pool") not in ("candidate_pool", "sector_pullback"):
+        raise ValueError("策略必须为 candidate_pool 或 sector_pullback")
+    _sector_config(env)
+    _write_env_key(key, value)
+    os.environ[key] = value
+
+
+def cmd_autobuy_config(_args):
+    """配置尾盘参数，所有默认值和字段定义均取自根 config.py。"""
+    import config
+    fields = [
+        ("1", "MINIQMT_AUTOBUY_STRATEGY", "默认策略", "candidate_pool / sector_pullback"),
+        ("2", "SECTOR_AUTOBUY_TIME", "触发时间", "14:00~14:59，多时点用逗号分隔"),
+        ("3", "SECTOR_AUTOBUY_WINDOW_MINUTES", "窗口分钟", "窗口不能超过 15:00"),
+        ("4", "SECTOR_AUTOBUY_TOP_N", "选股数量", "正整数"),
+        ("5", "SECTOR_AUTOBUY_MAX_PER_SECTOR", "每轮行业上限", "0=不限制"),
+        ("6", "SECTOR_AUTOBUY_MAX_POSITIONS", "账户持仓只数上限", "0=不另设上限"),
+        ("7", "SECTOR_AUTOBUY_STOCK_FORMULA", "个股公式", "strict / balanced / both"),
+        ("8", "SECTOR_AUTOBUY_SECTOR_FORMULA", "板块公式", "strict / balanced / both"),
+        ("9", "SECTOR_AUTOBUY_SCOPE", "共振范围", "resonance_first / strict_resonance_only / all_stocks"),
+        ("a", "SECTOR_AUTOBUY_MARKET_GATE", "大盘门禁", "miniqmt_ma5 / allA_ma34 / both"),
+        ("c", "SECTOR_AUTOBUY_ALLOW_CHINEXT", "允许创业板", "true / false"),
+        ("d", "SECTOR_AUTOBUY_ALLOW_STAR", "允许科创板", "true / false"),
+        ("e", "SECTOR_AUTOBUY_DEDUP_DAYS", "防重自然日", "-1=永久，0=当天"),
+        ("f", "SECTOR_AUTOBUY_WORKERS", "扫描线程", "1~16"),
+        ("g", "SECTOR_AUTOBUY_SCAN_TIMEOUT", "扫描超时秒数", "正整数"),
+    ]
+    while True:
+        print("\n  自动筛选与尾盘买入配置")
+        print("  写入项目 .env；同名环境变量优先，修改后重启相关服务。")
+        for choice, key, label, hint in fields:
+            if key == "MINIQMT_AUTOBUY_STRATEGY":
+                default = config.AUTOBUY_STRATEGY
+            else:
+                section, name, kind = config.SECTOR_AUTOBUY_ENV_FIELDS[key]
+                default = config.SECTOR_AUTOBUY_CONFIG[section][name]
+                default = ",".join(default) if kind == "time" else str(default).lower()
+            print(f"  [{choice}] {label}: {_env_value(key, str(default))}")
+        print("  [b] 返回")
+        choice = input("请选择配置项: ").strip().lower()
+        if choice in ("b", "q", ""):
+            return 0
+        field = next((item for item in fields if item[0] == choice), None)
+        if field is None:
+            print("无效选择")
+            continue
+        _, key, label, hint = field
+        value = input(f"{label}（{hint}，留空取消）: ").strip()
+        if value:
+            try:
+                _save_sector_config(key, value)
+                print("  ✓ 已保存；重启相关服务后生效")
+            except (ValueError, OSError) as exc:
+                print(f"  配置未保存: {exc}")
+
+
+def cmd_sector_autobuy_start(args=None):
+    return cmd_autobuy_start(args, simulate=bool(getattr(args, "simulate", False)),
+                             strategy="sector_pullback")
+
+
+def cmd_sector_autobuy_prewarm(_args):
+    return cmd_autobuy_start(simulate=True, strategy="sector_pullback", prewarm=True)
+
+
+def cmd_sector_autobuy_menu(_args):
+    """尾盘入口复用自动买入服务的同一个 PID、状态及日志。"""
+    while True:
+        print("\n  尾盘选股与买入控制")
+        print("  [1] 功能配置       [2] 缓存预热（仅行情）")
+        print("  [3] 模拟启动       [4] 实盘启动（会真实下单）")
+        print("  [5] 停止自动买入   [6] 查看状态   [7] 查看日志")
+        print("  [b] 返回服务管理")
+        choice = input("请选择: ").strip().lower()
+        if choice in ("b", "q", ""):
+            return 0
+        if choice == "1":
+            cmd_autobuy_config(None)
+        elif choice == "2":
+            cmd_sector_autobuy_prewarm(None)
+        elif choice in ("3", "4"):
+            cmd_sector_autobuy_start(argparse.Namespace(simulate=choice == "3"))
+        elif choice == "5":
+            cmd_autobuy_stop(None)
+        elif choice == "6":
+            cmd_autobuy_status(None)
+        elif choice == "7":
+            cmd_autobuy_logs(None)
+        else:
+            print("无效选择")
+
+
 def _autobuy_pid_file() -> Path:
     return PROJECT_ROOT / "data" / ".autobuy.pid"
 
@@ -1595,7 +1717,7 @@ def _autobuy_read_pid() -> int | None:
         return None
 
 
-def cmd_autobuy_start(args=None, simulate: bool = False) -> int:
+def cmd_autobuy_start(args=None, simulate: bool = False, strategy=None, prewarm=False) -> int:
     """启动自动买入服务。simulate=True 时加 --simulate（不发真实买单）。
 
     端口: autobuy 默认读 cfg 的 [web] base_url，但实际 Flask 端口由
@@ -1614,10 +1736,21 @@ def cmd_autobuy_start(args=None, simulate: bool = False) -> int:
         print("  ✗ 未找到配置文件 autobuy/miniqmt_autobuy.cfg，请先创建/检查")
         return 1
 
-    mode_label = "模拟运行" if simulate else "实盘"
-    print(f"  启动模式: {mode_label}")
+    strategy = strategy or _env_value("MINIQMT_AUTOBUY_STRATEGY", "candidate_pool")
+    if strategy not in ("candidate_pool", "sector_pullback"):
+        print("  自动买入策略无效，未启动")
+        return 1
+    env = _autobuy_environment()
+    if strategy == "sector_pullback":
+        try:
+            _sector_config(env)
+        except (ValueError, TypeError) as exc:
+            print(f"  尾盘配置无效，未启动: {exc}")
+            return 1
+        env["SECTOR_AUTOBUY_SIMULATION_MODE"] = "true" if simulate or prewarm else "false"
+    mode_label = "缓存预热（仅行情）" if prewarm else ("模拟运行" if simulate else "实盘")
+    print(f"  启动模式: {mode_label} 策略={strategy}")
 
-    env = os.environ.copy()
     port, port_src = _detect_running_web_port()
     if port is not None:
         base_url = f"http://127.0.0.1:{port}"
@@ -1629,10 +1762,13 @@ def cmd_autobuy_start(args=None, simulate: bool = False) -> int:
         print("         autobuy 查询持仓会失败并跳过本轮买入(fail-safe)。")
 
     (PROJECT_ROOT / "data").mkdir(exist_ok=True)
-    cmd = [sys.executable, "-m", "autobuy.app"]
+    cmd = [sys.executable, "-m", "autobuy.app", "--strategy", strategy]
     if simulate:
         cmd.append("--simulate")
-    creationflags = 0x00000010  # CREATE_NEW_CONSOLE，独立控制台
+    if prewarm:
+        cmd.append("--prewarm")
+    creationflags = (getattr(subprocess, "CREATE_NO_WINDOW", 0) if strategy == "sector_pullback"
+                     else 0x00000010)  # 尾盘进程后台运行，日志可在控制台查看
     try:
         proc = subprocess.Popen(
             cmd,
@@ -1692,6 +1828,7 @@ def cmd_autobuy_status(_args) -> int:
     if AUTOBUY_STATUS.exists():
         try:
             st = json.loads(AUTOBUY_STATUS.read_text(encoding="utf-8"))
+            print(f"  当前策略 : {st.get('strategy', 'candidate_pool')}")
             print(f"  最近触发 : {st.get('last_run')} [{st.get('trigger')}]")
             print(f"  候选/通过 : {st.get('candidates')} / {st.get('passed')}")
             print(f"  本轮买入 : {st.get('bought')}")
@@ -2480,6 +2617,7 @@ def cmd_menu(_args) -> int:
             print("   [k] 停止自动买入服务")
             print("   [l] 查看自动买入状态")
             print("   [m] 查看自动买入日志")
+            print("   [w] 尾盘选股与买入控制 (配置 / 预热 / 启停)")
 
         elif page == "data":
             print("  [数据源 & 交易通道配置]")
@@ -2535,7 +2673,7 @@ def cmd_menu(_args) -> int:
                 time.sleep(1)
                 continue
         elif page == "services":
-            if choice not in tuple("defghijklmv"):
+            if choice not in tuple("defghijklmvw"):
                 print(f"\n[警告] 无效选择: {choice!r}")
                 time.sleep(1)
                 continue
@@ -2707,6 +2845,9 @@ def cmd_menu(_args) -> int:
             cmd_autobuy_logs(None)
             pause_return()
 
+        elif choice == "w":
+            cmd_sector_autobuy_menu(None)
+
         # ---- 数据源 & 交易通道配置 ----
         elif choice == "n":
             print()
@@ -2809,6 +2950,11 @@ def main() -> int:
     sub.add_parser("autobuy-status")
     sub.add_parser("autobuy-log")
     sub.add_parser("autobuy-logs")
+    sub.add_parser("autobuy-config")
+    sub.add_parser("sector-autobuy")
+    sp = sub.add_parser("sector-autobuy-start")
+    sp.add_argument("--simulate", action="store_true", help="模拟运行，不发送买入请求")
+    sub.add_parser("sector-autobuy-prewarm")
 
     sub.add_parser("settlement-migrate")
     sub.add_parser("settlement-backfill")
@@ -2838,6 +2984,10 @@ def main() -> int:
         "autobuy-status": cmd_autobuy_status,
         "autobuy-log":    cmd_autobuy_logs,
         "autobuy-logs":   cmd_autobuy_logs,
+        "autobuy-config": cmd_autobuy_config,
+        "sector-autobuy": cmd_sector_autobuy_menu,
+        "sector-autobuy-start": cmd_sector_autobuy_start,
+        "sector-autobuy-prewarm": cmd_sector_autobuy_prewarm,
         "settlement-migrate":  cmd_settlement_migrate,
         "settlement-backfill": cmd_settlement_backfill,
         "settlement-import":   cmd_settlement_import,

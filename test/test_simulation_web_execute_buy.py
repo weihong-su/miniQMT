@@ -177,6 +177,53 @@ class TestWebExecuteBuySimulation(unittest.TestCase):
             cols = [d[0] for d in cur.description]
         return dict(zip(cols, row))
 
+
+    def test_L2_sector_automatic_chain(self):
+        """尾盘来源经过信号验证后，以自动策略标识完成模拟建仓。"""
+        from datetime import datetime
+        stamp = datetime(2026, 12, 10, 14, 30)
+        body = {"strategy": "custom_stock", "quantity": 1, "stocks": ["000001.SZ"],
+                "automatic_source": "sector_pullback", "account_id": "test_a",
+                "signal_time": stamp.isoformat()}
+        with patch.object(config, "ENABLE_AUTO_OPERATION", True), \
+             patch.object(config, "is_trade_time", return_value=True), \
+             patch("autobuy.sector.execution.settlement_db.get_account_id", return_value="test_a"), \
+             patch("autobuy.sector.execution.datetime", wraps=datetime) as clock, \
+             patch.object(self.executor, "buy_stock", wraps=self.executor.buy_stock) as buy, \
+             patch.object(self.strategy, "manual_buy", side_effect=AssertionError("尾盘不得走手动买入")):
+            clock.now.return_value = stamp
+            response = self.client.post("/api/actions/execute_buy", json=body)
+        self.assertEqual(response.get_json()["success_count"], 1)
+        self.assertIsNotNone(self._position("000001.SZ"))
+        self.assertEqual(buy.call_args.kwargs["strategy"], "sector_pullback")
+
+    def test_L2_sector_global_switch_blocks(self):
+        """自动总开关关闭时尾盘来源不建仓。"""
+        with patch.object(config, "ENABLE_AUTO_OPERATION", False):
+            response = self.client.post("/api/actions/execute_buy", json={
+                "strategy": "custom_stock", "quantity": 1, "stocks": ["000001.SZ"],
+                "automatic_source": "sector_pullback"})
+        self.assertEqual(response.get_json()["success_count"], 0)
+        self.assertIsNone(self._position("000001.SZ"))
+
+    def test_L2_sector_validation_blocks(self):
+        """活跃委托等信号验证未通过时，尾盘来源不得提交。"""
+        from datetime import datetime
+        stamp = datetime(2026, 12, 10, 14, 30)
+        with patch.object(config, "ENABLE_AUTO_OPERATION", True), \
+             patch.object(config, "is_trade_time", return_value=True), \
+             patch("autobuy.sector.execution.settlement_db.get_account_id", return_value="test_a"), \
+             patch("autobuy.sector.execution.datetime", wraps=datetime) as clock, \
+             patch.object(self.pm, "validate_trading_signal", return_value=False) as validate:
+            clock.now.return_value = stamp
+            response = self.client.post("/api/actions/execute_buy", json={
+                "strategy": "custom_stock", "quantity": 1, "stocks": ["000001.SZ"],
+                "automatic_source": "sector_pullback", "account_id": "test_a",
+                "signal_time": stamp.isoformat()})
+        validate.assert_called_once()
+        self.assertEqual(response.get_json()["success_count"], 0)
+        self.assertIsNone(self._position("000001.SZ"))
+
     # ---------- 用例 ----------
 
     def test_L2_01_full_chain_creates_position(self):

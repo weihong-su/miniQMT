@@ -16,6 +16,79 @@ logger = get_autobuy_logger("autobuy.client")
 
 
 class WebClient:
+
+    def _sector_get(self, path, params=None):
+        """严格解析尾盘查询，未知响应结构由调用方拒绝。"""
+        try:
+            resp = requests.get(self.base_url + path, params=params,
+                                headers=self._headers(), timeout=self.timeout)
+            data = resp.json()
+            if resp.status_code == 200 and isinstance(data, dict) and data.get("status") == "success":
+                return data
+        except (requests.RequestException, ValueError):
+            pass
+        return None
+
+    def get_sector_state(self):
+        """返回目标账号、持仓和在途买单；任一接口异常返回 None。"""
+        status = self._sector_get("/api/status")
+        positions = self._sector_get("/api/positions", {"version": -1})
+        orders = self._sector_get("/api/orders")
+        if not all((status, positions, orders)):
+            return None
+        account, settings = status.get("account"), status.get("settings")
+        rows = positions.get("data")
+        rows = rows.get("positions") if isinstance(rows, dict) else rows
+        order_rows = orders.get("data")
+        if not isinstance(account, dict) or not isinstance(settings, dict):
+            return None
+        account_id = str(account.get("id") or "")
+        if account_id in ("", "--") or account.get("dataStatus", "fresh") != "fresh":
+            return None
+        if not isinstance(rows, list) or not isinstance(order_rows, list) or positions.get("no_change"):
+            return None
+        held, pending = set(), set()
+        for row in rows:
+            if not isinstance(row, dict) or not row.get("stock_code"):
+                return None
+            try:
+                volume = float(row["volume"])
+                if not (0 <= volume < float("inf")):
+                    return None
+            except (KeyError, TypeError, ValueError):
+                return None
+            if volume > 0:
+                held.add(normalize_code(row["stock_code"]))
+        for row in order_rows:
+            if (not isinstance(row, dict) or not row.get("stock_code")
+                    or row.get("trade_type") not in ("BUY", "SELL")
+                    or not isinstance(row.get("is_pending"), bool)):
+                return None
+            if row["trade_type"] == "BUY" and row["is_pending"]:
+                pending.add(normalize_code(row["stock_code"]))
+        return {"account": account_id, "held": held, "pending": pending, "settings": settings}
+
+    def buy_sector(self, code, signal_time, account_id):
+        """提交尾盘来源；不重试 POST，异常响应视为提交结果未知。"""
+        body = {"strategy": "custom_stock", "quantity": 1, "stocks": [code],
+                "automatic_source": "sector_pullback",
+                "signal_time": signal_time, "account_id": account_id}
+        try:
+            resp = requests.post(self.base_url + "/api/actions/execute_buy",
+                                 json=body, headers=self._headers(), timeout=self.timeout)
+            data = resp.json()
+            if not isinstance(data, dict):
+                return False, resp.status_code, {"unknown": True}
+            success = (resp.status_code == 200 and data.get("status") == "success"
+                       and type(data.get("success_count")) is int and data["success_count"] == 1)
+            if (resp.status_code >= 500 or (resp.status_code == 200 and (
+                    data.get("status") not in ("success", "error")
+                    or (data.get("status") == "success" and type(data.get("success_count")) is not int)))):
+                data["unknown"] = True
+            return success, resp.status_code, data
+        except (requests.RequestException, ValueError) as exc:
+            return False, None, {"unknown": True, "error": str(exc)}
+
     def __init__(self, cfg: AutoBuyConfig):
         self.cfg = cfg
         self.base_url = cfg.base_url

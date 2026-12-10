@@ -24,6 +24,7 @@ const strategyLabels: Record<string, string> = {
   manual_simu: '模卖',
   external: '外部',
   default: '默认',
+  sector_pullback: '尾盘',
   reorder_take_profit_half: '浮盈',
   reorder_take_profit_full: '止盈',
   reorder_stop_loss: '止损'

@@ -69,6 +69,61 @@ class AutoBuyStore:
                 )
             self.conn.commit()
 
+
+    def init_sector_tables(self):
+        """尾盘状态单独建表，账号和模拟模式参与唯一约束。"""
+        import config
+        with self._lock:
+            self.conn.execute(f"PRAGMA busy_timeout={int(config.SECTOR_AUTOBUY_DB_TIMEOUT * 1000)}")
+            self.conn.executescript("""
+                CREATE TABLE IF NOT EXISTS sector_runs (
+                    account TEXT, trade_date TEXT, slot TEXT, simulation INTEGER,
+                    status TEXT, summary TEXT,
+                    PRIMARY KEY (account, trade_date, slot, simulation)
+                );
+                CREATE TABLE IF NOT EXISTS sector_attempts (
+                    account TEXT, stock_code TEXT, trade_date TEXT, slot TEXT,
+                    simulation INTEGER, status TEXT, result TEXT,
+                    PRIMARY KEY (account, stock_code, trade_date, slot, simulation)
+                );
+            """)
+            self.conn.commit()
+
+    def claim_sector_run(self, account, day, slot, simulation):
+        with self._lock:
+            cur = self.conn.execute(
+                "INSERT OR IGNORE INTO sector_runs VALUES (?,?,?,?,?,?)",
+                (account, day, slot, int(simulation), "running", "{}"))
+            self.conn.commit()
+            return cur.rowcount == 1
+
+    def finish_sector_run(self, account, day, slot, simulation, summary):
+        with self._lock:
+            self.conn.execute(
+                "UPDATE sector_runs SET status=?, summary=? "
+                "WHERE account=? AND trade_date=? AND slot=? AND simulation=?",
+                (summary["status"], json.dumps(summary, ensure_ascii=False),
+                 account, day, slot, int(simulation)))
+            self.conn.commit()
+
+    def record_sector_attempt(self, account, code, day, slot, simulation, status, result):
+        with self._lock:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO sector_attempts VALUES (?,?,?,?,?,?,?)",
+                (account, normalize_code(code), day, slot, int(simulation),
+                 status, json.dumps(result, ensure_ascii=False)))
+            self.conn.commit()
+
+    def recent_sector_codes(self, account, day, window_days):
+        cutoff = (datetime.strptime(day, "%Y-%m-%d") - timedelta(
+            days=max(0, window_days))).strftime("%Y-%m-%d")
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT stock_code FROM sector_attempts WHERE account=? AND simulation=0 "
+                "AND (status='unknown' OR (status='submitted' AND (?<0 OR trade_date>=?)))",
+                (account, window_days, cutoff)).fetchall()
+            return {row[0] for row in rows}
+
     # ---- 写入 ----
     def record_decision(self, run_time: str, stock_code: str, passed: bool, reason: dict) -> None:
         with self._lock:

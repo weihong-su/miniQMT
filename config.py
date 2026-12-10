@@ -125,6 +125,84 @@ ENABLE_ALLOW_BUY = True         # 是否允许买入操作
 ENABLE_ALLOW_SELL = True        # 是否允许卖出操作
 ENABLE_MACD_SELL = _env_bool("ENABLE_MACD_SELL", False)  # MACD技术指标卖出开关：False=满足条件仅记录信号不实盘卖出，True=执行真实卖出
 
+# ======================= 尾盘板块共振自动买入 =======================
+# candidate_pool 使用原候选池；sector_pullback 使用本仓库的尾盘扫描。
+AUTOBUY_STRATEGY = os.environ.get("MINIQMT_AUTOBUY_STRATEGY", "candidate_pool")
+SECTOR_AUTOBUY_CONFIG = {
+    "schedule": {
+        "daily_times": ["14:30"], "trigger_window_minutes": 15,
+    },
+    "scan": {
+        "mootdx_servers": [["117.34.114.14", 7709], ["218.75.126.9", 7709],
+                          ["115.238.90.165", 7709]],
+        "mootdx_timeout": 6, "max_workers": 6, "kline_count": 85,
+        "sector_universe": "all_sectors", "sector_formula_mode": "balanced",
+        "stock_formula_mode": "both", "enable_intraday_volume_projection": True,
+        "allow_main_board": True, "allow_chinext": True,
+        "allow_star": True, "allow_bse": False, "skip_st": True,
+        "skip_limit_up": True, "tdxhy_cfg_path": "",
+        "enable_block_concept_mapping": True,
+        "history_cache_path": "", "timeout_seconds": 300,
+    },
+    "selection": {
+        "top_n": 3, "stock_pool_scope": "resonance_first", "max_per_sector": 1,
+        "enable_market_gate": True, "market_gate_mode": "miniqmt_ma5",
+    },
+    "autobuy": {
+        "simulation_mode": os.environ.get("SECTOR_AUTOBUY_SIMULATION_MODE", "true").strip().lower()
+                           not in ("0", "false", "no", "off", "n", "f"),
+        "dedup_by_position": True, "dedup_by_pending_orders": True,
+        "dedup_window_days": 5, "max_total_positions": 0,
+    },
+}
+# 控制台配置写入 .env，环境变量与默认值共同生成生效配置。
+SECTOR_AUTOBUY_ENV_FIELDS = {
+    "SECTOR_AUTOBUY_TIME": ("schedule", "daily_times", "time"),
+    "SECTOR_AUTOBUY_WINDOW_MINUTES": ("schedule", "trigger_window_minutes", "int"),
+    "SECTOR_AUTOBUY_TOP_N": ("selection", "top_n", "int"),
+    "SECTOR_AUTOBUY_MAX_PER_SECTOR": ("selection", "max_per_sector", "int"),
+    "SECTOR_AUTOBUY_MAX_POSITIONS": ("autobuy", "max_total_positions", "int"),
+    "SECTOR_AUTOBUY_STOCK_FORMULA": ("scan", "stock_formula_mode", "str"),
+    "SECTOR_AUTOBUY_SECTOR_FORMULA": ("scan", "sector_formula_mode", "str"),
+    "SECTOR_AUTOBUY_SCOPE": ("selection", "stock_pool_scope", "str"),
+    "SECTOR_AUTOBUY_MARKET_GATE": ("selection", "market_gate_mode", "str"),
+    "SECTOR_AUTOBUY_ALLOW_CHINEXT": ("scan", "allow_chinext", "bool"),
+    "SECTOR_AUTOBUY_ALLOW_STAR": ("scan", "allow_star", "bool"),
+    "SECTOR_AUTOBUY_DEDUP_DAYS": ("autobuy", "dedup_window_days", "int"),
+    "SECTOR_AUTOBUY_WORKERS": ("scan", "max_workers", "int"),
+    "SECTOR_AUTOBUY_SCAN_TIMEOUT": ("scan", "timeout_seconds", "int"),
+}
+
+
+def get_sector_autobuy_config(environ=None):
+    """读取尾盘参数；非法输入由调用方显示错误，不静默启用交易。"""
+    from copy import deepcopy
+    values = os.environ if environ is None else environ
+    settings = deepcopy(SECTOR_AUTOBUY_CONFIG)
+    for name, (section, key, kind) in SECTOR_AUTOBUY_ENV_FIELDS.items():
+        value = values.get(name, "")
+        if not str(value).strip():
+            continue
+        value = str(value).strip()
+        if kind == "int":
+            value = int(value)
+        elif kind == "time":
+            value = [part.strip() for part in value.split(",")]
+        elif kind == "bool":
+            if value.lower() not in ("true", "false", "1", "0", "yes", "no", "on", "off"):
+                raise ValueError(f"{name} 必须填写 true 或 false")
+            value = value.lower() in ("true", "1", "yes", "on")
+        settings[section][key] = value
+    return settings
+
+SECTOR_AUTOBUY_SIGNAL_MAX_AGE_SECONDS = 120
+SECTOR_AUTOBUY_VOLUME_MULTIPLIER = 100
+SECTOR_AUTOBUY_QUOTE_BATCH_SIZE = 80
+SECTOR_AUTOBUY_DB_TIMEOUT = 15
+SECTOR_AUTOBUY_MAPPING_CACHE_SECONDS = 86400
+SECTOR_AUTOBUY_MAPPING_MAX_BYTES = 2 * 1024 * 1024
+SECTOR_AUTOBUY_STRATEGY_NAME = "sector_pullback"
+
 def is_global_monitor_enabled():
     """全局自动操作总开关：关闭时所有自动策略不再产生新交易动作。"""
     return bool(ENABLE_AUTO_OPERATION)

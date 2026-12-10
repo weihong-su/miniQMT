@@ -12,6 +12,8 @@
       "description": "验证 miniqmt_autobuy 候选池筛选/条件检查/防重/HTTP下单",
       "modules": [
         "test.test_autobuy",
+        "test.test_sector_formula_samples",
+        "test.test_sector_autobuy",
         "test.test_strategy_buy_price_type"
       ],
       "priority": "high"
@@ -228,7 +230,8 @@
       "description": "验证 scripts/_launcher.py 的环境检查 / 配置校验函数",
       "modules": [
         "test.test_launcher_deployment",
-        "test.test_launcher_menu_pages"
+        "test.test_launcher_menu_pages",
+        "test.test_sector_launcher"
       ],
       "priority": "high"
     },

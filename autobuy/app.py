@@ -40,6 +40,12 @@ class AutoBuyApp:
         self.store = AutoBuyStore()
         self.client = WebClient(cfg)
 
+        self.sector = None
+        if getattr(cfg, "strategy", "candidate_pool") == "sector_pullback":
+            from .sector.runner import SectorAutoBuy
+            self.sector = SectorAutoBuy(cfg, self.store, self.client)
+            return
+
         # data_manager 用于取行情/历史/标的明细 (独立进程内自取，下单才走 HTTP)
         from data_manager import get_data_manager
         self.dm = get_data_manager()
@@ -56,6 +62,11 @@ class AutoBuyApp:
     # 单轮执行
     # ------------------------------------------------------------------
     def run_once(self, trigger: str) -> None:
+        if getattr(self, "sector", None) is not None:
+            status = self.sector.run(trigger)
+            logger.info("尾盘执行状态=%s", status["status"])
+            self._write_status(status)
+            return
         run_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         mode_tag = " [模拟运行]" if self.cfg.simulation_mode else ""
         logger.info(f"===== 触发自动买入 [{trigger}]{mode_tag} {run_time} =====")
@@ -221,6 +232,12 @@ class AutoBuyApp:
         )
 
     def _tick(self) -> None:
+        if getattr(self, "sector", None) is not None:
+            status = self.sector.tick()
+            if status is not None:
+                logger.info("尾盘执行状态=%s", status["status"])
+                self._write_status(status)
+            return
         now = datetime.now()
         mode = self.cfg.mode
 
@@ -302,6 +319,9 @@ def _log_startup_banner(cfg) -> None:
         f"进程 PID={os.getpid()} 运行方式="
         f"{'模拟(不下单)' if cfg.simulation_mode else '实盘(会真实下单)'}"
     )
+    if getattr(cfg, "strategy", "candidate_pool") == "sector_pullback":
+        logger.info("策略=尾盘板块共振 调度=%s 模拟=%s", cfg.daily_times, cfg.simulation_mode)
+        return
     logger.info(
         f"候选池: {cfg.db_path} 表={','.join(cfg.tables)} "
         f"取运行日前 {cfg.latest_n_dates} 个交易日"
@@ -345,6 +365,9 @@ def main() -> int:
         "--simulate", action="store_true",
         help="模拟运行: 不发送真实买入请求，其余逻辑照常(覆盖配置 risk.simulation_mode)",
     )
+    parser.add_argument("--strategy", choices=("candidate_pool", "sector_pullback"),
+                        default=config.AUTOBUY_STRATEGY, help="候选池或尾盘板块共振策略")
+    parser.add_argument("--prewarm", action="store_true", help="预热尾盘策略前复权历史缓存")
     args = parser.parse_args()
 
     try:
@@ -353,8 +376,24 @@ def main() -> int:
         logger.error(f"加载配置失败: {e}")
         return 1
 
+    cfg.strategy = args.strategy
+    if args.strategy == "sector_pullback" or args.prewarm:
+        from .sector.config import AppConfig
+        sector_cfg = AppConfig()
+        cfg.simulation_mode = sector_cfg.autobuy.simulation_mode
+        cfg.mode = "daily"
+        cfg.daily_times = [tuple(map(int, s.split(":"))) for s in sector_cfg.schedule.daily_times]
+        cfg.max_buys_per_run = sector_cfg.selection.top_n
     if args.simulate:
         cfg.simulation_mode = True
+    if args.prewarm:
+        from .sector.provider import MootdxProvider
+        provider = MootdxProvider(sector_cfg)
+        try:
+            logger.info("尾盘缓存预热: %s", provider.prewarm_history_cache())
+        finally:
+            provider.close()
+        return 0
 
     _log_startup_banner(cfg)
     _refresh_calendar_at_startup()
