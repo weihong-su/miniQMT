@@ -7,6 +7,7 @@ import time
 from typing import Any, Dict, List, Optional, Set
 
 import pandas as pd
+import config
 
 from .config import AppConfig
 from .provider import MootdxProvider, TDX_56_INDUSTRIES
@@ -88,6 +89,7 @@ def evaluate_market_gate(
     benchmarks: Dict[str, pd.DataFrame],
     mode: str = "miniqmt_ma5",
     enabled: bool = True,
+    expected_trade_date: Optional[str] = None,
 ) -> MarketGateResult:
 
     latest_date = ""
@@ -97,7 +99,20 @@ def evaluate_market_gate(
         first_df = next(iter(benchmarks.values()))
         latest_date = str(first_df["date"].iloc[-1]) if not first_df.empty else ""
 
-    details: Dict[str, Any] = {}
+    target_date = expected_trade_date or latest_date
+    data_issues = {}
+    current = {}
+    for symbol, frame in benchmarks.items():
+        if frame is None or frame.empty or str(frame["date"].iloc[-1]) != target_date:
+            data_issues[symbol] = "指数日期不匹配或缺失"
+        else:
+            current[symbol] = frame
+    benchmarks = current
+    required = ("000001", "399001", "399005") if mode == "miniqmt_ma5" else ("880008",) if mode == "allA_ma34" else ("000001", "399001", "399005", "880008")
+    for symbol in required:
+        if symbol not in benchmarks:
+            data_issues.setdefault(symbol, "指数数据缺失")
+    details: Dict[str, Any] = {"data_issues": data_issues}
     ma5_flags = {}
     for sym in ("000001", "399001", "399005"):
         df = benchmarks.get(sym)
@@ -186,6 +201,7 @@ class MarketPullbackScanner:
             benchmarks,
             mode=self.cfg.selection.market_gate_mode,
             enabled=self.cfg.selection.enable_market_gate,
+            expected_trade_date=now.strftime("%Y-%m-%d") if is_live_intraday else None,
         )
         trade_date = gate.latest_trade_date
         if not trade_date or (is_live_intraday and trade_date != now.strftime("%Y-%m-%d")):
@@ -193,11 +209,15 @@ class MarketPullbackScanner:
 
         csi_ret20 = 0.0
         df_csi = benchmarks.get("000300")
-        if df_csi is not None and len(df_csi) >= 22:
+        if (df_csi is not None and len(df_csi) >= 22
+                and str(df_csi["date"].iloc[-1]) == trade_date):
             csi_ret20 = float(df_csi["close"].iloc[-1] / df_csi["close"].iloc[-21] - 1.0)
 
+        progress = getattr(self.provider, "progress", lambda *args: None)
         sectors_meta, stock_names = self.provider.discover_universes()
+        progress("mappings", 0, 1)
         stock_to_ind, stock_to_concepts = self.provider.load_sector_stock_mappings(sectors_meta)
+        progress("mappings", 1, 1)
 
         sector_dfs = self.provider.fetch_sectors_daily_parallel(sectors_meta)
         triggered_sectors: List[SectorSignal] = []
@@ -262,7 +282,11 @@ class MarketPullbackScanner:
         if not stock_dfs:
             raise RuntimeError("未取得有效个股行情，停止尾盘扫描")
         candidates: List[StockCandidate] = []
-        for code, df_st in stock_dfs.items():
+        analysis = {"total": len(stock_dfs), "invalid_or_stale": 0, "formula_miss": 0, "limit_up": 0, "candidates": 0}
+        progress("analysis", 0, len(stock_dfs))
+        for index, (code, df_st) in enumerate(stock_dfs.items(), 1):
+            if index % config.AUTOBUY_ANALYSIS_PROGRESS_STOCKS == 0:
+                progress("analysis", index, len(stock_dfs))
             name = stock_names.get(code, "")
             ev = evaluate_pullback_signal(
                 df_st,
@@ -271,14 +295,17 @@ class MarketPullbackScanner:
                 is_index=False,
             )
             if not ev.get("valid") or ev.get("trade_date") != trade_date:
+                analysis["invalid_or_stale"] += 1
                 continue
             ok, tag = match_formula_mode(ev, self.cfg.scan.stock_formula_mode)
             if not ok:
+                analysis["formula_miss"] += 1
                 continue
 
             if self.cfg.scan.skip_limit_up and len(df_st) >= 2:
                 prev_c = float(df_st["close"].iloc[-2])
                 if is_limit_up_unbuyable(code, ev["close"], prev_c, ev["open"], ev["high"], ask1=None, name=name):
+                    analysis["limit_up"] += 1
                     continue
 
             ind_code = stock_to_ind.get(code, "")
@@ -329,6 +356,14 @@ class MarketPullbackScanner:
                 )
             )
 
+        analysis["candidates"] = len(candidates)
+        provider_stats["analysis"] = analysis
+        provider_stats["market_data_issues"] = gate.details.get("data_issues", {})
+        if gate.details.get("data_issues"):
+            logger.warning("大盘指数存在缺失或过期数据: %s，仅使用当日有效指数", gate.details["data_issues"])
+        if analysis["invalid_or_stale"]:
+            logger.warning("个股分析跳过无效或非当日行情 %s/%s", analysis["invalid_or_stale"], len(stock_dfs))
+        progress("analysis", len(stock_dfs), len(stock_dfs))
         if time.monotonic() >= self.provider.deadline:
             raise TimeoutError("尾盘分析超时，本轮结果不参与买入")
         elapsed = round(time.time() - t0, 2)

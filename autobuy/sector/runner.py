@@ -71,12 +71,17 @@ class SectorAutoBuy:
                 report = scanner.run_scan(now_dt=now, is_live_intraday=True)
             summary.update(candidates=len(report.stock_candidates), checked=report.stocks_scanned,
                            elapsed_seconds=report.elapsed_seconds, account=account,
-                           provider_stats=report.provider_stats)
+                           provider_stats=report.provider_stats,
+                           market_gate=asdict(report.market_gate),
+                           sectors_scanned=report.sectors_scanned,
+                           triggered_sectors=len(report.triggered_sectors),
+                           bullish_sectors=len(report.bullish_sectors))
             if report.trade_date != day:
                 summary["status"] = "stale_market_data"
                 return summary
             if self.cfg.selection.enable_market_gate and not report.market_gate.passed:
                 summary["status"] = "market_gate_blocked"
+                summary["empty_reason"] = "market_gate_blocked"
                 return summary
             recent = self.store.recent_sector_codes(
                 account, day, self.cfg.autobuy.dedup_window_days)
@@ -87,6 +92,14 @@ class SectorAutoBuy:
                  "industry": c.industry_name, "tier": c.resonance_tier}
                 for c in selected.selected]
             summary["passed"] = len(selected.selected)
+            summary["selection_skips"] = selected.skipped_counts
+            if not report.stock_candidates:
+                analysis = report.provider_stats.get("analysis", {})
+                summary["empty_reason"] = ("invalid_market_data" if analysis.get("invalid_or_stale") == report.stocks_scanned and report.stocks_scanned
+                                           else "no_eligible_signal" if analysis.get("invalid_or_stale", 0) or analysis.get("limit_up", 0)
+                                           else "no_formula_match")
+            elif not selected.selected:
+                summary["empty_reason"] = "selection_filtered"
             for decision in selected.decisions:
                 detail = asdict(decision)
                 detail.update(account=account, strategy="sector_pullback", slot=slot)
@@ -132,6 +145,8 @@ class SectorAutoBuy:
                 if status == "unknown":
                     summary["status"] = "submission_unknown"
                     break
+            if selected.selected and not summary["bought"] and "empty_reason" not in summary:
+                summary["empty_reason"] = "no_executable_selection"
             return summary
         except Exception as exc:
             logger.exception("尾盘扫描或买入失败: %s", exc)
@@ -141,5 +156,7 @@ class SectorAutoBuy:
             self.store.finish_sector_run(account, day, slot, self.simulation, summary)
             if self.scanner is None:
                 scanner.close()
-            logger.info("尾盘结果: 状态=%s 入选=%s 结果列表=%s 模拟=%s",
-                        summary["status"], summary["passed"], summary["bought"], self.simulation)
+            if self.runtime is None:
+                logger.info("尾盘结果: 状态=%s 入选=%s 结果列表=%s 模拟=%s 原因=%s",
+                            summary["status"], summary["passed"], summary["bought"], self.simulation,
+                            summary.get("empty_reason", "已有入选结果" if summary["bought"] else summary["status"]))

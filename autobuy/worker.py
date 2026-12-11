@@ -1,5 +1,6 @@
 """只读行情工作进程，不导入买入客户端或交易执行器。"""
 import json
+import logging
 import os
 from pathlib import Path
 import pickle
@@ -11,6 +12,35 @@ from datetime import datetime
 def atomic_json(path, value):
     from .locking import write_json
     write_json(path, value)
+
+
+class WorkerIssueHandler(logging.Handler):
+    """把子进程警告有界传回父进程，避免临时日志删除后丢失问题。"""
+    def __init__(self, path):
+        super().__init__(logging.WARNING)
+        self.path = path
+        self.issues = {}
+        self.omitted = 0
+
+    def emit(self, record):
+        # 同一记录可能沿子 logger 和根 logger 到达，计数只能增加一次。
+        if getattr(record, "_autobuy_issue_reported", False):
+            return
+        record._autobuy_issue_reported = True
+        import config
+        message = record.getMessage()
+        for key, value in os.environ.items():
+            if value and any(word in key.upper() for word in ("TOKEN", "PASSWORD", "SECRET", "CREDENTIAL")):
+                message = message.replace(value, "***")
+        message = message[:config.AUTOBUY_WORKER_ISSUE_MAX_CHARS]
+        key = (record.levelname, message)
+        if key in self.issues:
+            self.issues[key]["count"] += 1
+        elif len(self.issues) < config.AUTOBUY_WORKER_ISSUE_LIMIT:
+            self.issues[key] = {"level": record.levelname, "message": message, "count": 1}
+        else:
+            self.omitted += 1
+        atomic_json(self.path, {"issues": list(self.issues.values()), "omitted_count": self.omitted})
 
 
 def candidate_scan(request):
@@ -67,6 +97,9 @@ def candidate_scan(request):
 def main():
     request = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     kind = request["kind"]
+    issue_handler = WorkerIssueHandler(Path(request["result"]).parent / "issues.json")
+    for name in ("autobuy", "miniQMT", ""):
+        logging.getLogger(name).addHandler(issue_handler)
     if kind not in ("calendar", "prewarm", "scan", "candidate_scan"):
         raise ValueError("行情工作进程不接受交易任务")
     now = datetime.fromisoformat(request["now"])
@@ -112,8 +145,13 @@ def main():
         traceback.print_exc()
         return 1
     finally:
-        if provider is not None:
-            provider.close()
+        try:
+            if provider is not None:
+                provider.close()
+        finally:
+            for name in ("autobuy", "miniQMT", ""):
+                logging.getLogger(name).removeHandler(issue_handler)
+            issue_handler.close()
 
 
 if __name__ == "__main__":

@@ -257,3 +257,5 @@ miniqmt.bat autobuy-stop
 操作命令、配置和长期验收边界见[常驻运行说明](../docs/site/miniqmt/autobuy.md#unattended-runtime)。完整回归报告见[无人值守优化报告](../docs/plans/autobuy_unattended_report_20261210.md)。
 
 控制台手动启动现在打开独立实时窗口，任务结束保留结果；自动恢复实例退出后关闭窗口，错误保留在状态和日志中。服务运行中 [2] 提交在线预热，重复请求合并并避开尾盘决策窗口；单独预热超时后从检查点有限续跑。状态页明确展示未触发选股、最近维护、接口不兼容和缓存原因。详见[窗口与在线预热](../docs/site/miniqmt/autobuy.md#unattended-runtime)。
+
+运行日志已将状态心跳和显示频率分开：状态每 30 秒更新，正常等待摘要每 5 分钟一行，采集进度通常每 15 秒一行。阶段、完成、异常和恢复不省略；子进程警告合并计数后传回主窗口，选股结果显示门禁及无候选原因。诊断与验收见[日志审查报告](../docs/plans/autobuy_log_audit_report_20261211.md)。

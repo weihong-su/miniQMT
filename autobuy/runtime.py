@@ -68,7 +68,11 @@ class AutoBuyRuntime:
         self._process = None
         self._worker_progress = None
         self._context = None
-        self._last_summary = 0.0
+        self._last_idle_log = None
+        self._last_progress_log = None
+        self._last_progress_at = None
+        self._last_progress_stamp = None
+        self._progress_stalled = False
         self._last_reconcile = 0.0
         self._next_interval = self.clock() + timedelta(minutes=cfg.interval_minutes)
         self.identity = hashlib.sha256(
@@ -164,11 +168,50 @@ class AutoBuyRuntime:
         self.publish(dependency=dependency, dependency_message=DEPENDENCY_MESSAGES[dependency])
 
     def log_progress(self, progress):
-        labels = {"universe": "股票列表", "stocks": "个股日线", "sectors": "板块日线",
-                  "benchmarks": "指数行情", "candidate_scan": "候选池检查"}
-        phase = labels.get(progress.get("phase"), progress.get("phase", "行情"))
-        logger.info("行情预热/扫描进度: %s %s/%s", phase,
-                    progress.get("completed", 0), progress.get("total", 0))
+        labels = {"universe": "股票列表", "stocks": "个股补采", "sectors": "板块日线",
+                  "benchmarks": "指数行情", "quotes": "实时行情", "analysis": "公式分析",
+                  "mappings": "行业映射", "candidate_scan": "候选池检查"}
+        stamp = (progress.get("phase"), progress.get("completed"), progress.get("total"))
+        now = time.monotonic()
+        with self._lock:
+            if stamp == self._last_progress_stamp:
+                return False
+            phase_changed = self._last_progress_stamp is None or stamp[0] != self._last_progress_stamp[0]
+            self._last_progress_stamp = stamp
+            self._last_progress_at = now
+            if self._progress_stalled:
+                logger.info("行情进度已恢复: %s", labels.get(stamp[0], stamp[0]))
+                self._progress_stalled = False
+            complete = isinstance(stamp[1], (int, float)) and stamp[1] == stamp[2]
+            if (not phase_changed and not complete and self._last_progress_log is not None
+                    and now - self._last_progress_log < config.AUTOBUY_PROGRESS_LOG_SECONDS):
+                return False
+            self._last_progress_log = now
+        logger.info("行情进度: %s %s/%s", labels.get(stamp[0], stamp[0] or "行情"), stamp[1], stamp[2])
+        return True
+
+    def log_heartbeat(self):
+        now = time.monotonic()
+        with self._lock:
+            busy = self._process is not None
+            if busy:
+                if (self._last_progress_at is not None and not self._progress_stalled
+                        and now - self._last_progress_at >= config.AUTOBUY_STALL_WARNING_SECONDS):
+                    self._progress_stalled = True
+                    logger.warning("行情任务暂无新进展，继续等待至任务截止时间；超时将回收并保留检查点")
+                return False
+            if self._last_idle_log is not None and now - self._last_idle_log < config.AUTOBUY_IDLE_LOG_SECONDS:
+                return False
+            self._last_idle_log = now
+            cache = self.state.get("cache", {})
+            dependency = self.state.get("dependency")
+            issue = DEPENDENCY_MESSAGES.get(dependency, dependency)
+            level = logging.INFO if dependency in ("ready", "manual", "unverified") else logging.WARNING
+            logger.log(level, "服务等待: 下次=%s；缓存=%s %s；接口=%s",
+                       self.state.get("next_task", "计算中"), cache.get("asof", "未准备"),
+                       "就绪" if cache.get("ready") else "未就绪",
+                       "正常" if dependency == "ready" else issue)
+        return True
 
     def stop_requested(self):
         control = read_json(self.control_path)
@@ -183,26 +226,25 @@ class AutoBuyRuntime:
 
     def publish(self, **values):
         with self._lock:
-            changed = any(key in values and values[key] != self.state.get(key)
-                          for key in ("phase", "status", "dependency"))
-            if "phase" in values and values["phase"] != self.state.get("phase"):
+            previous_phase = self.state.get("phase")
+            previous_dependency = self.state.get("dependency")
+            if "phase" in values and values["phase"] != previous_phase:
                 self.state["last_progress_at"] = self.clock().isoformat()
             self.state.update(values)
             self.state["updated_at"] = self.clock().isoformat()
             self.state["heartbeat_at"] = self.clock().isoformat()
             self.state["account"] = self.account
             write_json(self.status_path, self.state)
-            if changed:
-                logger.info("运行阶段: %s；任务结果: %s；接口: %s；下次: %s",
-                    PHASE_LABELS.get(self.state["phase"], self.state["phase"]),
-                    STATUS_LABELS.get(self.state["status"], self.state["status"]),
-                    DEPENDENCY_MESSAGES.get(self.state["dependency"], self.state["dependency"]),
-                    self.state.get("next_task", "计算中"))
-            if time.monotonic() - self._last_summary >= config.AUTOBUY_SUMMARY_SECONDS:
-                self._last_summary = time.monotonic()
-                logger.info("服务摘要: 阶段=%s 策略=%s 模拟=%s 下次任务=%s",
-                            self.state["phase"], self.cfg.strategy,
-                            self.cfg.simulation_mode, self.state.get("next_task", "计算中"))
+            dependency = self.state.get("dependency")
+            if dependency != previous_dependency:
+                message = DEPENDENCY_MESSAGES.get(dependency, dependency)
+                if dependency == "ready":
+                    logger.info("接口已恢复并完成账号检查" if previous_dependency not in ("unverified", None)
+                                else "接口与账号检查通过")
+                elif dependency not in ("manual", "unverified"):
+                    logger.warning("接口检查异常: %s；暂停新增交易，稍后自动复查", message)
+            if self.state.get("phase") != previous_phase:
+                logger.info("运行阶段: %s", PHASE_LABELS.get(self.state["phase"], self.state["phase"]))
 
     def _heartbeat_loop(self):
         last_heartbeat = 0.0
@@ -224,10 +266,7 @@ class AutoBuyRuntime:
                             last_progress = stamp
                 if time.monotonic() - last_heartbeat >= config.AUTOBUY_HEARTBEAT_SECONDS:
                     self.publish()
-                    logger.info("服务心跳: %s；下次任务=%s；账号=%s",
-                                PHASE_LABELS.get(self.state["phase"], self.state["phase"]),
-                                self.state.get("next_task", "计算中"),
-                                self.account or ("无需交易账号" if self.manual else "等待接口预检"))
+                    self.log_heartbeat()
                     last_heartbeat = time.monotonic()
             except OSError as exc:
                 logger.error("心跳写入失败，停止新增交易: %s", exc)
@@ -235,6 +274,50 @@ class AutoBuyRuntime:
 
     def request_stop(self):
         self.stop_event.set()
+
+    def report_worker_issues(self, path, seen, final=False):
+        diagnostic = read_json(path)
+        if not isinstance(diagnostic, dict):
+            return
+        issues = diagnostic.get("issues", [])
+        if not isinstance(issues, list):
+            return
+        for row in issues[:config.AUTOBUY_WORKER_ISSUE_LIMIT]:
+            if not isinstance(row, dict):
+                continue
+            message = str(row.get("message", ""))[:config.AUTOBUY_WORKER_ISSUE_MAX_CHARS]
+            key = (row.get("level"), message)
+            count = row.get("count", 1)
+            if key not in seen or (final and seen[key] != count):
+                logger.log(logging.ERROR if row.get("level") in ("ERROR", "CRITICAL") else logging.WARNING,
+                           "行情任务提示: %s（累计 %s 次）", message, count)
+                seen[key] = count
+        omitted = diagnostic.get("omitted_count", 0)
+        if omitted and (None not in seen or (final and seen[None] != omitted)):
+            logger.warning("行情任务另有 %s 条不同提示，已限制明细数量；请检查数据完整性", omitted)
+            seen[None] = omitted
+        if issues:
+            with self._lock:
+                self.state["worker_issues"] = issues[:config.AUTOBUY_WORKER_ISSUE_LIMIT]
+
+    def worker_failure_detail(self, directory, returncode):
+        detail = read_json(directory / "error.json")
+        message = detail.get("error") if isinstance(detail, dict) else None
+        if not message:
+            try:
+                with (directory / "stdout.log").open("rb") as stream:
+                    stream.seek(0, os.SEEK_END)
+                    stream.seek(max(0, stream.tell() - config.AUTOBUY_WORKER_ERROR_TAIL_BYTES))
+                    message = stream.read().decode("utf-8", errors="replace").strip()
+            except OSError:
+                message = ""
+        message = str(message or "未提供错误详情")
+        secrets = [self.cfg.api_token] + [value for key, value in os.environ.items() if
+            any(word in key.upper() for word in ("TOKEN", "PASSWORD", "SECRET", "CREDENTIAL"))]
+        for secret in secrets:
+            if secret:
+                message = message.replace(secret, "***")
+        return "行情子进程退出码 %s: %s" % (returncode, message[-config.AUTOBUY_WORKER_ISSUE_MAX_CHARS:])
 
     def worker(self, kind, now=None, timeout=None):
         """仅行情和维护准备进入可回收子进程，交易始终由服务主进程提交。"""
@@ -247,9 +330,17 @@ class AutoBuyRuntime:
         if timeout <= 0:
             raise TimeoutError("行情任务已超过执行期限")
         directory = Path(tempfile.mkdtemp(prefix="miniqmt-autobuy-job-"))
+        issue_seen = {}
+        with self._lock:
+            self._last_progress_log = None
+            self._last_progress_stamp = None
+            self._last_progress_at = time.monotonic()
+            self._progress_stalled = False
+        self.publish(progress={}, worker_issues=[], active_task_kind=kind, status="running")
         try:
             payload = {"kind": kind, "now": now.isoformat(),
                        "result": str(directory / "result.pkl"),
+                       "issues": str(directory / "issues.json"),
                        "progress": str(directory / "progress.json")}
             if kind == "candidate_scan":
                 payload["config"] = {key: value for key, value in vars(self.cfg).items() if key != "api_token"}
@@ -290,15 +381,22 @@ class AutoBuyRuntime:
                 self.publish(worker_pid=process.pid, worker_token=process_token(process.pid))
                 deadline = time.monotonic() + timeout
                 while process.poll() is None:
+                    self.report_worker_issues(directory / "issues.json", issue_seen)
                     if self.stop_event.wait(config.AUTOBUY_WORKER_POLL_SECONDS):
                         raise JobCancelled("已取消行情任务")
                     if time.monotonic() >= deadline:
                         raise TimeoutError("行情任务超过硬超时，已停止子进程")
                 if process.returncode != 0:
-                    detail = read_json(directory / "error.json").get("error", "行情子进程异常退出")
-                    raise RuntimeError(detail)
+                    raise RuntimeError(self.worker_failure_detail(directory, process.returncode))
             with (directory / "result.pkl").open("rb") as stream:
                 result = pickle.load(stream)
+            self.report_worker_issues(directory / "issues.json", issue_seen, final=True)
+            issues = read_json(directory / "issues.json").get("issues", [])
+            if issues:
+                if isinstance(result, dict):
+                    result["worker_issues"] = issues
+                elif hasattr(result, "provider_stats"):
+                    result.provider_stats["worker_issues"] = issues
             progress = read_json(directory / "progress.json")
             if isinstance(progress, dict) and progress:
                 self.publish(progress=progress, last_progress_at=progress.get("updated_at"))
@@ -314,6 +412,7 @@ class AutoBuyRuntime:
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=config.AUTOBUY_WORKER_GRACE_SECONDS)
+            self.report_worker_issues(directory / "issues.json", issue_seen, final=True)
             self._worker_progress = None
             self.publish(worker_pid=None, worker_token=None, deadline_at=None)
             # 临时目录由本调用创建，删除前验证解析路径仍属于系统临时目录。
@@ -366,10 +465,51 @@ class AutoBuyRuntime:
             next_retry = (now + timedelta(seconds=delay)).isoformat()
             state = "retry_wait"
         self.store.finish_job(key, state, now.isoformat(), result, next_retry)
+        self.log_task_result(row["kind"] if row else "buy", result, next_retry)
         self.publish(status=result.get("status", state), last_result=result,
                      last_task_kind=row["kind"] if row else None, last_task_at=now.isoformat(),
                      phase=state if state in ("retry_wait", "submission_unknown") else "waiting",
-                     next_retry_at=next_retry, deadline_at=None, next_task=self.next_task(now))
+                     next_retry_at=next_retry, deadline_at=None, active_task_kind=None,
+                     last_error=result.get("error"), next_task=self.next_task(now))
+
+    def log_task_result(self, kind, result, next_retry):
+        status = result.get("status", "completed")
+        label = TASK_LABELS.get(kind, kind)
+        if status not in ("completed", "market_gate_blocked"):
+            action = ("将在 " + next_retry[11:19] + " 重试") if next_retry else "本轮不再重试"
+            reason = result.get("error") or STATUS_LABELS.get(status, status)
+            level = logging.ERROR if status == "submission_unknown" else logging.INFO if status == "cancelled" else logging.WARNING
+            logger.log(level, "%s结束: %s；%s", label, reason, action)
+            return
+        if kind == "buy":
+            gate = result.get("market_gate") or {}
+            gate_text = "通过" if gate.get("passed") is True else "未通过" if gate.get("passed") is False else "未提供"
+            reasons = {"invalid_market_data": "缺乏有效当日行情，本轮不买入",
+                       "no_eligible_signal": "无股票满足全部信号及可买条件",
+                       "no_formula_match": "无股票命中公式", "selection_filtered": "候选经持仓/行业/范围等规则过滤",
+                       "market_gate_blocked": "大盘门禁未通过", "no_executable_selection": "入选股在提交前被保护规则拦截"}
+            reason = reasons.get(result.get("empty_reason"), "已有入选结果" if result.get("bought") else "无可执行标的")
+            logger.info("选股结束: 扫描=%s；公式候选=%s；入选=%s；大盘=%s；%s=%s；原因=%s；耗时=%ss",
+                        result.get("checked", 0), result.get("candidates", 0), result.get("passed", 0),
+                        gate_text, "模拟选中" if self.cfg.simulation_mode else "委托提交",
+                        result.get("bought", []), reason, result.get("elapsed_seconds", 0))
+            analysis = (result.get("provider_stats") or {}).get("analysis", {})
+            if analysis:
+                logger.info("筛选统计: 无效或过期=%s；公式未命中=%s；涨停过滤=%s；选择过滤=%s",
+                            analysis.get("invalid_or_stale", 0), analysis.get("formula_miss", 0),
+                            analysis.get("limit_up", 0), result.get("selection_skips", {}))
+        elif kind == "prewarm":
+            cache = self.state.get("cache", {})
+            stats = result.get("prewarm") or {}
+            logger.info("预热完成: 日期=%s；就绪=%s/%s；历史不足=%s；缺失=%s；缓存复用=%s，补采=%s",
+                        cache.get("asof", "未提供"), cache.get("ready_stocks", 0), cache.get("eligible", 0),
+                        cache.get("insufficient_history", 0), cache.get("missing_stocks", 0),
+                        stats.get("cache_hits", 0), stats.get("network_fetches", 0))
+            if cache.get("missing_stocks", 0):
+                logger.warning("预热仍有 %s 只未就绪，已排除缺失数据；覆盖率 %.2f%%",
+                               cache["missing_stocks"], 100 * cache.get("coverage", 0))
+        else:
+            logger.info("%s完成", label)
 
     def prepare_buy(self, trigger):
         now = self.clock()
@@ -388,7 +528,7 @@ class AutoBuyRuntime:
                              "trigger": trigger, "sent": False, "signal_time": now.isoformat()}
         try:
             self.ensure_disk()
-            self.publish(phase="checking", last_run=now.isoformat(),
+            self.publish(phase="checking", status="running", active_task_kind="buy", last_run=now.isoformat(),
                          deadline_at=(now + timedelta(seconds=config.SECTOR_AUTOBUY_SIGNAL_MAX_AGE_SECONDS)).isoformat())
             state = self.client.get_sector_state()
             if state is None:
@@ -477,8 +617,6 @@ class AutoBuyRuntime:
                      submitted=[] if self.cfg.simulation_mode else bought,
                      candidates=result.get("candidates"), checked=result.get("checked"),
                      passed=result.get("passed"), trigger=context["trigger"])
-        logger.info("%s=%s 执行结果=%s", "模拟选中" if self.cfg.simulation_mode else "委托提交",
-                    bought, result["status"])
         self._finish(context["job_key"], result, retry)
         self.client.automatic_context = None
 
@@ -557,7 +695,6 @@ class AutoBuyRuntime:
             row = self.store.get_job(key)
             retry = row["attempts"] < config.AUTOBUY_PREWARM_MAX_ATTEMPTS
             self._finish(key, {"status": "failed", "error": str(exc)}, retry=retry)
-            logger.warning("%s 任务失败，已保留已有数据: %s", kind, exc)
         return True
 
     def process_prewarm_request(self, now):

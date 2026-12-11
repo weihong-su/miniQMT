@@ -600,7 +600,9 @@ miniQMT 内部统一使用 `000001.SZ` / `600036.SH` / `920118.BJ` 格式。用�
 | `SECTOR_AUTOBUY_SIMULATION_MODE` | `true` | 尾盘默认模拟；控制台启动显式传递模式 |
 | `AUTOBUY_ENABLE_AUTOMATIC_PREWARM` | `true` | 环境变量可关闭自动预热 |
 | `AUTOBUY_PREWARM_TIMES` / `AUTOBUY_PREWARM_CUTOFF` | `08:50,13:40,15:40` / `14:20` | 交易日缓存检查时点及盘中截止 |
-| `AUTOBUY_HEARTBEAT_SECONDS` / `AUTOBUY_SUMMARY_SECONDS` | `30` / `1800` | 状态心跳和日志摘要间隔 |
+| `AUTOBUY_HEARTBEAT_SECONDS` / `AUTOBUY_IDLE_LOG_SECONDS` | `30` / `300` | 状态心跳与正常等待日志间隔，二者分开 |
+| `AUTOBUY_PROGRESS_LOG_SECONDS` / `AUTOBUY_STALL_WARNING_SECONDS` | `15` / `60` | 采集进度限频与无新进度告警阈值；阶段切换和完成不省略 |
+| `AUTOBUY_WORKER_ISSUE_LIMIT` / `AUTOBUY_WORKER_ISSUE_MAX_CHARS` | `8` / `400` | 子进程告警明细上限；保留计数、隐藏凭据并传回主窗口 |
 | `AUTOBUY_MAX_RETRIES` / `AUTOBUY_RETRY_SECONDS` | `3` / `(15,30,60)` | 未提交故障的最大重试次数与退避秒数 |
 | `AUTOBUY_WORKER_TIMEOUT_SECONDS` / `AUTOBUY_STOP_TIMEOUT_SECONDS` | `300` / `15` | 通用行情任务与优雅停止超时；尾盘采集另受扫描上限和信号时效限制 |
 | `AUTOBUY_STATUS_STALE_SECONDS` | `90` | 恢复检查的心跳过期阈值 |

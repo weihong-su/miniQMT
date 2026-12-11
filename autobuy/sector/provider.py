@@ -434,10 +434,14 @@ class MootdxProvider:
 
         bench_symbols = ["000001", "399001", "399005", "000300", "880008"]
         out: Dict[str, pd.DataFrame] = {}
-        for sym in bench_symbols:
+        for index, sym in enumerate(bench_symbols, 1):
             df = self.fetch_index_daily(sym, count=self.cfg.scan.kline_count)
             if not df.empty:
                 out[sym] = df
+            self.progress("benchmarks", index, len(bench_symbols))
+        missing = [symbol for symbol in bench_symbols if symbol not in out]
+        if missing:
+            logger.warning("基准指数行情缺失: %s，缺失指标不参与大盘门禁", ",".join(missing))
         return out
 
     def fetch_sectors_daily_parallel(self, sectors: List[Dict[str, Any]]) -> Dict[str, pd.DataFrame]:
@@ -449,14 +453,17 @@ class MootdxProvider:
             return sec_code, self.fetch_index_daily(sec_code, count=self.cfg.scan.kline_count)
 
         with ThreadPoolExecutor(max_workers=self.cfg.scan.max_workers) as pool:
-            for fut in self._bounded(pool, _fetch_one, (s["sector_code"] for s in sectors)):
+            for index, fut in enumerate(self._bounded(pool, _fetch_one, (s["sector_code"] for s in sectors)), 1):
                 try:
                     sc, df = fut.result()
                     if not df.empty:
                         results[sc] = df
                 except Exception as e:
                     logger.debug("Sector fetch error: %s", e)
+                self.progress("sectors", index, len(sectors))
 
+        if len(results) < len(sectors):
+            logger.warning("板块行情缺失 %s/%s，缺失板块不参与本轮共振", len(sectors) - len(results), len(sectors))
         self.progress("sectors", len(results), len(sectors))
         logger.info("Fetched %d/%d sector indices in %.2fs", len(results), len(sectors), time.time() - t0)
         return results
@@ -498,9 +505,10 @@ class MootdxProvider:
             return rows
 
         with ThreadPoolExecutor(max_workers=self.cfg.scan.max_workers) as pool:
-            for fut in self._bounded(pool, _fetch_batch, batches):
+            for index, fut in enumerate(self._bounded(pool, _fetch_batch, batches), 1):
                 for c6, q in fut.result():
                     quotes_map[c6] = q
+                self.progress("quotes", min(index * batch_size, len(codes)), len(codes))
 
         logger.info("Fetched live batch quotes for %d/%d stocks in %.2fs", len(quotes_map), len(codes), time.time() - t0)
         return quotes_map
@@ -551,6 +559,11 @@ class MootdxProvider:
         active_quotes = sum(1 for q in quotes_map.values() if q["price"] > 0.1 and q["volume"] >= 100.0)
         live_active = is_live_intraday and (active_quotes >= max(50, int(len(all_codes) * 0.15)))
         stats["live_quotes_active"] = live_active
+        stats["live_quotes_received"] = len(quotes_map)
+        stats["live_quotes_missing"] = max(0, len(all_codes) - len(quotes_map)) if is_live_intraday else 0
+        if is_live_intraday and stats["live_quotes_missing"]:
+            logger.warning("实时行情缺失 %s/%s；%s", stats["live_quotes_missing"], len(all_codes),
+                           "缺失股票不参与实时筛选" if live_active else "改取当日日线并严格复核日期")
 
         target_codes: List[str] = []
         if live_active:
@@ -610,6 +623,8 @@ class MootdxProvider:
             need_fetch.append(code)
 
         stats["network_fetches"] = len(need_fetch)
+        stats["fetch_errors"] = 0
+        self.progress("stocks", 0, len(need_fetch))
         cache_today = (not is_live_intraday and now_dt.strftime("%H:%M:%S")
                        >= config.HISTORY_TODAY_DAILY_AVAILABLE_AFTER)
         if need_fetch:
@@ -642,7 +657,7 @@ class MootdxProvider:
                         if cdf is not None and not cdf.empty:
                             result_dfs[c6] = cdf
                     except Exception:
-                        pass
+                        stats["fetch_errors"] += 1
                     self.progress("stocks", index, len(need_fetch))
                     if index % config.AUTOBUY_CACHE_CHECKPOINT_STOCKS == 0:
                         self.save_history_cache()
@@ -673,6 +688,10 @@ class MootdxProvider:
             self._cache_dirty = True
         self.save_history_cache()
         stats["valid_stocks"] = len(result_dfs)
+        stats["missing_stocks"] = max(0, len(target_codes) - len(result_dfs))
+        if stats["missing_stocks"] or stats["fetch_errors"]:
+            logger.warning("个股日线未取得 %s/%s，取数异常 %s 次；保留已有完整缓存",
+                           stats["missing_stocks"], len(target_codes), stats["fetch_errors"])
         stats["timed_out"] = time.monotonic() >= self.deadline
         return result_dfs, stats
 
