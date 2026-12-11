@@ -1838,7 +1838,7 @@ class TradingExecutor:
                 self.order_cache[key]['risk_order_id'] = order_id
 
     def buy_stock(self, stock_code, volume=None, price=None, amount=None, price_type=xtc.FIX_PRICE,
-                  callback=None, strategy='default', signal_type=None, signal_info=None):
+                  callback=None, strategy='default', signal_type=None, signal_info=None, request_id=None):
         """
         买入股票
 
@@ -2039,7 +2039,7 @@ class TradingExecutor:
                 while retry_count < max_retries:
                     try:
                         # 使用position_manager中的easy_qmt_trader进行买入
-                        order_remark = f"auto_{strategy}"
+                        order_remark = "ab_" + request_id[:24] if request_id else f"auto_{strategy}"
                         submitted_at = time.time()
                         risk_submitted = True
                         returned_id = self.position_manager.qmt_trader.buy(

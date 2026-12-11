@@ -11,6 +11,7 @@ import configparser
 import logging
 import os
 import re
+import threading
 from dataclasses import dataclass, field
 from logging.handlers import RotatingFileHandler
 
@@ -30,37 +31,45 @@ _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # ---------------------------------------------------------------------------
 # 独立 logger
 # ---------------------------------------------------------------------------
+_logger_lock = threading.RLock()
+
+
 def get_autobuy_logger(name: str = "autobuy") -> logging.Logger:
-    """获取 autobuy 专用 logger，幂等地配置文件 + 控制台双输出。"""
-    logger = logging.getLogger(name)
-    if getattr(logger, "_autobuy_configured", False):
-        return logger
-
-    logger.setLevel(logging.DEBUG)
-    logger.propagate = False
-
-    os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
-    fmt = logging.Formatter(
-        "%(asctime)s [%(levelname)s] [%(name)s] %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
-
-    # 文件只记 INFO+，控制体积；DEBUG 级决策明细已落库 autobuy.db，无需重复落盘。
-    file_handler = RotatingFileHandler(
-        LOG_PATH, maxBytes=3 * 1024 * 1024, backupCount=3, encoding="utf-8"
-    )
-    file_handler.setLevel(logging.INFO)
-    file_handler.setFormatter(fmt)
-    logger.addHandler(file_handler)
-
-    console = logging.StreamHandler()
-    console.setLevel(logging.INFO)
-    console.setFormatter(fmt)
-    logger.addHandler(console)
-
-    logger._autobuy_configured = True  # type: ignore[attr-defined]
-    return logger
-
+    """一个进程使用一个文件处理器，子 logger 仅向统一入口传播。"""
+    import config as main_config
+    with _logger_lock:
+        parent = logging.getLogger("autobuy")
+        if not getattr(parent, "_autobuy_configured", False):
+            parent.setLevel(logging.DEBUG)
+            parent.propagate = False
+            os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+            fmt = logging.Formatter(
+                "%(asctime)s [%(levelname)s] [%(name)s] %(message)s",
+                datefmt="%Y-%m-%d %H:%M:%S")
+            handler = RotatingFileHandler(
+                LOG_PATH, maxBytes=main_config.AUTOBUY_LOG_MAX_BYTES,
+                backupCount=main_config.AUTOBUY_LOG_BACKUP_COUNT,
+                encoding="utf-8", delay=True)
+            handler.setLevel(logging.INFO)
+            handler.setFormatter(fmt)
+            parent.addHandler(handler)
+            console = logging.StreamHandler()
+            console.setLevel(logging.INFO)
+            console.setFormatter(fmt)
+            parent.addHandler(console)
+            parent._autobuy_configured = True
+        if name != "autobuy" and not name.startswith("autobuy."):
+            name = "autobuy." + name
+        target = logging.getLogger(name)
+        if target is not parent:
+            if getattr(target, "_autobuy_configured", False):
+                for handler in list(target.handlers):
+                    target.removeHandler(handler)
+                    handler.close()
+                target._autobuy_configured = False
+            target.setLevel(logging.DEBUG)
+            target.propagate = True
+        return target
 
 # ---------------------------------------------------------------------------
 # 配置数据类

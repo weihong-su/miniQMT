@@ -44,7 +44,7 @@
 | `price` | 成交价格 |
 | `volume` | 成交数量 |
 | `trade_id` | 成交/流水 ID；模拟为 `SIM{timestamp}{counter}`，普通实盘流水可使用订单 ID，实盘网格确认模式下为券商成交回报 ID |
-| `strategy` | 策略标识：`simu`(模拟) / `auto_partial`(浮盈) / `auto_full`(止盈) / `stop_loss`(止损) / `grid`(网格) / `manual`(手动，网关侧) / `M_real`(手买) / `M_simu`(模买) / `manual_real`(手卖) / `manual_simu`(模卖) / `external`(外部) / `default`(默认)。括号内为 Web 界面显示标签 |
+| `strategy` | 策略标识：`simu`(模拟) / `auto_partial`(浮盈) / `auto_full`(止盈) / `stop_loss`(止损) / `grid`(网格) / `manual`(手动，网关侧) / `M_real`(手买) / `M_simu`(模买) / `manual_real`(手卖) / `manual_simu`(模卖) / `external`(外部) / `default`(默认) / `autobuy`(自动买入) / `sector_pullback`(尾盘)。括号内为 Web 界面显示标签 |
 | `timestamp` | 交易时间 |
 
 实盘网格在 `GRID_CONFIRM_LIVE_ORDER_BY_DEAL = True` 时，委托阶段不会写入本表；只有收到真实成交回报并完成网格账本落账后，才补写 `strategy = grid` 的普通成交流水。
@@ -122,6 +122,21 @@ QMT 未连接时 `balance()` 返回整行 0，而**资产恒等式拦不住它**
 - 持仓/净值快照及活跃网格账本保留；非 active 网格会话沿用 365 天保留规则，按外键依赖处理关联记录。
 
 参数与手动预览入口见[维护配置](configuration.md#runtime-maintenance)及[无人值守运行](unattended.md#runtime-retention)。
+
+## 自动买入持久化
+
+| 位置 / 表 | 关键身份 | 用途 |
+| --- | --- | --- |
+| `data/autobuy.db` · `buy_history` | 证券、时间、账号、模拟标记 | 候选池买入尝试与历史防重；旧无账号记录保守兼容 |
+| 同库 · `decision_log` | 检查时间、证券 | 已检查股票的条件、评分与跳过原因 |
+| 同库 · `sector_runs` | 账号、交易日、时段、模拟标记 | 尾盘时段执行占位及结果 |
+| 同库 · `sector_attempts` | 上述身份加证券 | 模拟、提交、拒绝或未知结果；未知实盘请求持续防重 |
+| 同库 · `autobuy_jobs` | `job_key` | 买入、预热、日历和维护任务，记录尝试次数及下次重试时间 |
+| 目标账号 `config.DB_PATH` · `autobuy_requests` | 账号、`request_id` | 服务端先占位后提交；保存来源、证券、模式、准确备注和委托号 |
+
+`autobuy_requests.state` 为 `unknown`、`submitted` 或 `rejected`。`submitted` 仅表示提交已确认，成交仍按真实回报核对。查询完整成交证据时可返回 `fill_state=filled`，不将提交台账冒充成交流水。详情见[来源协议](web-api.md#autobuy-protocol)。
+
+自有库使用 WAL 和同步提交，维护前一致性备份并保留 7 份；完成摘要保留 180 天，决策及失败/模拟尝试保留 90 天。运行中、待重试、未知记录以及真实成功防重历史受保护。真实历史会随业务增长，不能为缩库删除防重证据。独立的 `autobuy_market.db` 只是可重建行情缓存，超过预算在空闲时回收。
 
 ## 网格交易表
 

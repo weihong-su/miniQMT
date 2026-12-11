@@ -32,7 +32,7 @@
 |------|------|------|
 | miniQMT 主程序 | 5000 | 交易策略引擎 + Web 监控 |
 | XtQuantManager | 8888 | 多账号 HTTP 网关（可选） |
-| miniqmt_autobuy | 无固定端口 | 独立自动买入进程，复用 Web API 下单 |
+| miniqmt_autobuy | 无固定端口 | 候选池/尾盘共振、预热和恢复控制，复用账号 Flask 自动买入协议 |
 
 ## 许可证
 

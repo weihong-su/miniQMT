@@ -12,6 +12,7 @@ miniqmt_autobuy 独立进程入口与调度。
 from __future__ import annotations
 
 import argparse
+import configparser
 import json
 import os
 import random
@@ -20,6 +21,13 @@ import threading
 from datetime import date, datetime
 
 import config
+if __name__ == "__main__":
+    os.environ["MINIQMT_LOG_FILE"] = os.environ.get(
+        "MINIQMT_AUTOBUY_CORE_LOG_PATH", os.path.join(os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__))), "logs", "miniqmt_autobuy_core.log"))
+    os.environ["MINIQMT_AUTOBUY_DEFER_LOG"] = "1"
+    config.LOG_MAX_SIZE = config.AUTOBUY_LOG_MAX_BYTES
+    config.LOG_BACKUP_COUNT = config.AUTOBUY_LOG_BACKUP_COUNT
 import trade_calendar
 from .config import DEFAULT_CFG_PATH, PROJECT_ROOT, get_autobuy_logger, load_config
 from .pool import normalize_code, read_candidates
@@ -34,16 +42,21 @@ TICK_SECONDS = 30
 
 
 class AutoBuyApp:
-    def __init__(self, cfg):
+    def __init__(self, cfg, runtime=None):
         self.cfg = cfg
-        self.stop_event = threading.Event()
-        self.store = AutoBuyStore()
-        self.client = WebClient(cfg)
+        self.runtime = runtime
+        self.stop_event = runtime.stop_event if runtime else threading.Event()
+        self.store = runtime.store if runtime else AutoBuyStore()
+        self.client = runtime.client if runtime else WebClient(cfg)
 
         self.sector = None
         if getattr(cfg, "strategy", "candidate_pool") == "sector_pullback":
             from .sector.runner import SectorAutoBuy
-            self.sector = SectorAutoBuy(cfg, self.store, self.client)
+            self.sector = SectorAutoBuy(cfg, self.store, self.client,
+                                        cfg=runtime.sector_cfg if runtime else None, runtime=runtime)
+            return
+        if runtime is not None:
+            self.dm = None
             return
 
         # data_manager 用于取行情/历史/标的明细 (独立进程内自取，下单才走 HTTP)
@@ -62,6 +75,52 @@ class AutoBuyApp:
     # 单轮执行
     # ------------------------------------------------------------------
     def run_once(self, trigger: str) -> None:
+        runtime = getattr(self, "runtime", None)
+        if runtime is None:
+            return self._run_candidate_once(trigger)
+        state = runtime.prepare_buy(trigger)
+        if state is None:
+            return
+        try:
+            if self.sector is not None:
+                result = self.sector.run(trigger, initial_state=state)
+            else:
+                result = self._candidate_worker_once(trigger)
+            retry = result.get("status") in ("failed", "query_failed", "stale_market_data", "signal_expired")
+            runtime.finish_buy(result, retry=retry)
+        except Exception as exc:
+            logger.warning("自动买入执行中断: %s", exc)
+            runtime.finish_buy({"status": "failed", "error": str(exc)}, retry=True)
+
+    def _candidate_worker_once(self, trigger):
+        runtime = self.runtime
+        result = runtime.worker("candidate_scan", timeout=runtime.scan_budget())
+        status = dict(result)
+        chosen = status.pop("chosen", [])
+        decisions = status.pop("decisions", [])
+        status.update(trigger=trigger, simulation_mode=self.cfg.simulation_mode,
+                      strategy="candidate_pool", bought=[])
+        for code, ok, reason in decisions:
+            self.store.record_decision(runtime.clock().isoformat(), code, ok,
+                                       dict(reason, account=runtime.account))
+        for code in chosen:
+            if runtime.stop_event.is_set() or runtime.scan_budget(reserve=False) <= 0:
+                status["status"] = "signal_expired"
+                break
+            if self.cfg.simulation_mode:
+                success, http, response = True, None, {"simulated": True}
+            else:
+                success, http, response = self.client.buy(code)
+            self.store.record_buy(code, trigger, success, http, response,
+                                  is_simulation=self.cfg.simulation_mode, account=runtime.account)
+            if success:
+                status["bought"].append(code)
+            if response.get("unknown"):
+                status["status"] = "submission_unknown"
+                break
+        return status
+
+    def _run_candidate_once(self, trigger: str) -> None:
         if getattr(self, "sector", None) is not None:
             status = self.sector.run(trigger)
             logger.info("尾盘执行状态=%s", status["status"])
@@ -274,6 +333,8 @@ class AutoBuyApp:
             logger.error(f"本轮执行异常 [{trigger}]: {e}", exc_info=True)
 
     def run_loop(self) -> None:
+        if getattr(self, 'runtime', None) is not None:
+            return self.runtime.serve(self.run_once)
         if self.cfg.simulation_mode:
             logger.info("⚠️  模拟运行模式: 不会发送真实买入请求，其余逻辑照常执行")
         logger.info(
@@ -305,6 +366,8 @@ class AutoBuyApp:
             logger.debug(f"写状态文件失败: {e}")
 
     def close(self) -> None:
+        if getattr(self, 'runtime', None) is not None:
+            return
         self.store.close()
         try:
             if os.path.exists(STATUS_FILE):
@@ -368,61 +431,88 @@ def main() -> int:
     parser.add_argument("--strategy", choices=("candidate_pool", "sector_pullback"),
                         default=config.AUTOBUY_STRATEGY, help="候选池或尾盘板块共振策略")
     parser.add_argument("--prewarm", action="store_true", help="预热尾盘策略前复权历史缓存")
+    parser.add_argument("--resume-profile", action="store_true", help="按已保存的账号与模式恢复常驻服务")
     args = parser.parse_args()
 
+    from .runtime import AutoBuyRuntime, JobCancelled
+    from .locking import read_json
+    sector_cfg = None
     try:
-        cfg = load_config(args.config)
-    except (FileNotFoundError, ValueError) as e:
-        logger.error(f"加载配置失败: {e}")
-        return 1
-
-    cfg.strategy = args.strategy
-    if args.strategy == "sector_pullback" or args.prewarm:
-        from .sector.config import AppConfig
-        sector_cfg = AppConfig()
-        cfg.simulation_mode = sector_cfg.autobuy.simulation_mode
-        cfg.mode = "daily"
-        cfg.daily_times = [tuple(map(int, s.split(":"))) for s in sector_cfg.schedule.daily_times]
-        cfg.max_buys_per_run = sector_cfg.selection.top_n
-    if args.simulate:
-        cfg.simulation_mode = True
-    if args.prewarm:
-        from .sector.provider import MootdxProvider
-        provider = MootdxProvider(sector_cfg)
-        try:
-            logger.info("尾盘缓存预热: %s", provider.prewarm_history_cache())
-        finally:
-            provider.close()
-        return 0
-
-    _log_startup_banner(cfg)
-    _refresh_calendar_at_startup()
-
-    app = AutoBuyApp(cfg)
-
-    def _handle_signal(signum, _frame):
-        logger.info(f"收到信号 {signum}，准备退出...")
-        app.shutdown()
-
-    for sig in (signal.SIGINT, getattr(signal, "SIGTERM", signal.SIGINT)):
-        try:
-            signal.signal(sig, _handle_signal)
-        except (ValueError, OSError):
-            pass
-
-    try:
-        if args.once:
-            if cfg.simulation_mode:
-                logger.info("⚠️  模拟运行模式: 不会发送真实买入请求，其余逻辑照常执行")
-            app.run_once("manual-once")
+        if args.resume_profile:
+            if not read_json(os.path.join(PROJECT_ROOT, "data", ".autobuy_control.json")).get("desired_running"):
+                print("服务已被人工停止，不执行自动恢复")
+                return 0
+            from .config import AutoBuyConfig
+            saved = read_json(os.path.join(PROJECT_ROOT, "data", ".autobuy_profile.json"))
+            if not saved.get("account") or not saved.get("config"):
+                raise ValueError("缺少已绑定账号的运行配置")
+            cfg = AutoBuyConfig()
+            for key, value in saved["config"].items():
+                if key != "api_token":
+                    setattr(cfg, key, value)
+            cfg.daily_times = [tuple(value) for value in cfg.daily_times]
+            credentials = configparser.ConfigParser(inline_comment_prefixes=(";", "#"))
+            credentials.read(saved.get("config_path") or args.config, encoding="utf-8")
+            cfg.api_token = credentials.get("web", "api_token", fallback="").strip() or os.environ.get("QMT_API_TOKEN", "")
+            cfg.validate()
+            if cfg.strategy == "sector_pullback":
+                from .sector.config import AppConfig
+                sector_cfg = AppConfig(saved["sector_settings"])
         else:
-            app.run_loop()
+            cfg = load_config(args.config)
+            cfg.strategy = "sector_pullback" if args.prewarm else args.strategy
+            if cfg.strategy == "sector_pullback":
+                from .sector.config import AppConfig
+                sector_cfg = AppConfig()
+                cfg.simulation_mode = sector_cfg.autobuy.simulation_mode
+                cfg.mode = "daily"
+                cfg.daily_times = [tuple(map(int, s.split(":"))) for s in sector_cfg.schedule.daily_times]
+                cfg.max_buys_per_run = sector_cfg.selection.top_n
+            if args.simulate:
+                cfg.simulation_mode = True
+            cfg.config_path = os.path.abspath(args.config)
+    except (OSError, ValueError, KeyError, configparser.Error) as exc:
+        print(f"加载自动买入配置失败: {exc}")
+        return 1
+    active_sector = sector_cfg
+    try:
+        with AutoBuyRuntime(cfg, active_sector, manual=args.once or args.prewarm,
+                            recovering=args.resume_profile) as runtime:
+            _log_startup_banner(cfg)
+            if not args.resume_profile and not args.once and not args.prewarm:
+                from .locking import write_json
+                write_json(runtime.data_dir / ".autobuy_restarts.json", {"attempts": []})
+            def handle_signal(signum, frame):
+                logger.info("收到停止信号，停止新任务并保存状态")
+                runtime.request_stop()
+            for sig in (signal.SIGINT, getattr(signal, "SIGTERM", signal.SIGINT)):
+                try:
+                    signal.signal(sig, handle_signal)
+                except (ValueError, OSError):
+                    pass
+            if args.prewarm:
+                runtime.run_data_job("prewarm", "manual")
+                return 0 if runtime.cache_ready() else 1
+            app = AutoBuyApp(cfg, runtime=runtime)
+            try:
+                if args.once:
+                    app.run_once("manual-once")
+                else:
+                    app.run_loop()
+            finally:
+                app.close()
+    except JobCancelled:
+        print("人工停止已覆盖本次恢复请求")
+        return 0
+    except BlockingIOError:
+        print("已有自动买入或预热任务运行，本次不重复启动")
+        return 2
     except KeyboardInterrupt:
-        logger.info("收到 KeyboardInterrupt，退出")
-    finally:
-        app.close()
+        return 0
+    except Exception as exc:
+        logger.exception("自动买入服务异常退出: %s", exc)
+        return 1
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

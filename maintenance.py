@@ -241,20 +241,21 @@ def cleanup_trading_db(db_path: str | None = None, now: datetime | None = None) 
     return summary
 
 
-def cleanup_autobuy_db(db_path: str | None = None, now: datetime | None = None) -> dict:
+def _cleanup_autobuy_db_unlocked(db_path: str | None = None, now: datetime | None = None) -> dict:
     """清理自动买入复盘库中的高频决策明细。"""
     from autobuy.store import DEFAULT_DB_PATH
 
     db_path = db_path or DEFAULT_DB_PATH
     now = now or datetime.now()
-    summary = {"db_path": db_path, "decision_log": 0, "buy_history": 0, "vacuum": False}
+    summary = {"db_path": db_path, "decision_log": 0, "buy_history": 0, "sector_runs": 0,
+               "sector_attempts": 0, "autobuy_jobs": 0, "vacuum": False}
     if not os.path.exists(db_path):
         return summary
 
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=config.AUTOBUY_MAINTENANCE_LOCK_SECONDS)
     try:
-        conn.execute("PRAGMA busy_timeout = 30000")
-        summary["decision_log"] = _delete_older_than(
+        conn.execute("PRAGMA busy_timeout = %d" % int(config.AUTOBUY_MAINTENANCE_LOCK_SECONDS * 1000))
+        summary["decision_log"] = _delete_expired_batches(
             conn,
             "decision_log",
             "run_time",
@@ -270,8 +271,25 @@ def cleanup_autobuy_db(db_path: str | None = None, now: datetime | None = None) 
                 conn, "buy_history", "buy_time",
                 now - timedelta(days=config.AUTOBUY_ATTEMPT_RETENTION_DAYS), condition,
             )
+        summary["sector_attempts"] = _delete_expired_batches(
+            conn, "sector_attempts", "trade_date",
+            now - timedelta(days=config.AUTOBUY_ATTEMPT_RETENTION_DAYS),
+            "status NOT IN ('unknown','submitting') AND (simulation=1 OR status IN ('rejected','failed'))")
+        run_condition = "status NOT IN ('running','retry_wait','unknown','submission_unknown')"
+        if _table_exists(conn, "sector_attempts"):
+            run_condition += """ AND NOT EXISTS (
+                SELECT 1 FROM sector_attempts a WHERE a.account=sector_runs.account
+                AND a.trade_date=sector_runs.trade_date AND a.slot=sector_runs.slot
+                AND a.simulation=sector_runs.simulation AND a.status='unknown')"""
+        summary["sector_runs"] = _delete_expired_batches(
+            conn, "sector_runs", "trade_date",
+            now - timedelta(days=config.AUTOBUY_RUN_RETENTION_DAYS), run_condition)
+        summary["autobuy_jobs"] = _delete_expired_batches(
+            conn, "autobuy_jobs", "updated_at",
+            now - timedelta(days=config.AUTOBUY_RUN_RETENTION_DAYS),
+            "status NOT IN ('running','retry_wait','submission_unknown')")
         if (
-            summary["decision_log"] + summary["buy_history"] >= getattr(config, "DB_MAINTENANCE_VACUUM_MIN_DELETED_ROWS", 1000)
+            sum(summary[key] for key in ("decision_log", "buy_history", "sector_runs", "sector_attempts", "autobuy_jobs")) >= getattr(config, "DB_MAINTENANCE_VACUUM_MIN_DELETED_ROWS", 1000)
             and getattr(config, "DB_MAINTENANCE_ENABLE_VACUUM", True)
         ):
             conn.execute("VACUUM")
@@ -279,6 +297,63 @@ def cleanup_autobuy_db(db_path: str | None = None, now: datetime | None = None) 
     finally:
         conn.close()
     return summary
+
+
+def cleanup_autobuy_db(db_path=None, now=None, scheduled=False):
+    """同库维护串行执行，自动维护先备份且一天只完成一次。"""
+    from autobuy.store import DEFAULT_DB_PATH
+    from autobuy.locking import FileLock
+    from runtime_retention import create_regression_backup, backup_candidates, check_database, checked_path
+    db_path = db_path or DEFAULT_DB_PATH
+    now = now or datetime.now()
+    if not os.path.exists(db_path):
+        return {"db_path": db_path, "decision_log": 0, "buy_history": 0, "vacuum": False}
+    if scheduled and config.is_market_hours():
+        return {"db_path": db_path, "skipped": "trading_hours"}
+    try:
+        with FileLock(db_path + ".maintenance.lock", config.AUTOBUY_MAINTENANCE_LOCK_SECONDS):
+            marker = Path(db_path + ".maintenance.json")
+            if scheduled and marker.exists():
+                from autobuy.locking import read_json
+                state = read_json(marker)
+                if state.get("date") == now.strftime("%Y-%m-%d"):
+                    return {"db_path": db_path, "skipped": "already_done"}
+            backup = None
+            if scheduled:
+                if config.AUTOBUY_BACKUP_KEEP < 1:
+                    raise ValueError("自动买入备份保留份数必须为正数")
+                backup = create_regression_backup(db_path, prune=False)
+            result = _cleanup_autobuy_db_unlocked(db_path, now)
+            if scheduled:
+                parent = Path(db_path).absolute().parent
+                paths = backup_candidates(db_path)
+                for item in paths[:config.AUTOBUY_BACKUP_KEEP]:
+                    check_database(item)
+                for item in paths[config.AUTOBUY_BACKUP_KEEP:]:
+                    checked_path(item, parent).unlink()
+                from autobuy.locking import write_json
+                write_json(marker, {"date": now.strftime("%Y-%m-%d")})
+                result["backup_path"] = backup
+            return result
+    except BlockingIOError:
+        return {"db_path": db_path, "skipped": "busy"}
+
+
+def cleanup_autobuy_market_cache(path):
+    """候选池行情缓存可重建，空闲时超预算回收，不触及交易库。"""
+    path = Path(path)
+    if path.name != "autobuy_market.db":
+        raise ValueError("只允许维护独立的自动买入行情缓存")
+    files = [path, Path(str(path) + "-wal"), Path(str(path) + "-shm")]
+    total = sum(item.stat().st_size for item in files if item.exists())
+    if total <= config.AUTOBUY_MARKET_CACHE_MAX_BYTES:
+        return {"bytes": total, "removed": False}
+    if path.exists():
+        with closing(sqlite3.connect(str(path), timeout=config.AUTOBUY_MAINTENANCE_LOCK_SECONDS)) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        for item in files:
+            item.unlink(missing_ok=True)
+    return {"bytes": total, "removed": True}
 
 
 def _summarize_maintenance_result(result: dict) -> tuple[int, bool]:
@@ -301,7 +376,7 @@ def run_database_maintenance(now: datetime | None = None) -> dict:
     now = now or datetime.now()
     result = {
         "trading_db": cleanup_trading_db(now=now),
-        "autobuy_db": cleanup_autobuy_db(now=now),
+        "autobuy_db": cleanup_autobuy_db(now=now, scheduled=True),
     }
     deleted_rows, vacuum_ran = _summarize_maintenance_result(result)
     vacuum_text = "已执行" if vacuum_ran else "未执行"

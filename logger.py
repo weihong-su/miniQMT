@@ -122,7 +122,8 @@ def _create_file_handler(path):
         path,
         encoding='utf-8',  # 指定编码为 UTF-8
         maxBytes=config.LOG_MAX_SIZE,
-        backupCount=config.LOG_BACKUP_COUNT
+        backupCount=config.LOG_BACKUP_COUNT,
+        delay=bool(os.environ.get("MINIQMT_AUTOBUY_DEFER_LOG"))
     )
     handler.setFormatter(log_formatter)
     return handler

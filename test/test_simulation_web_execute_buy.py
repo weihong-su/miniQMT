@@ -178,6 +178,42 @@ class TestWebExecuteBuySimulation(unittest.TestCase):
         return dict(zip(cols, row))
 
 
+    def test_L2_automatic_request_idempotency_and_readback(self):
+        """真实 Flask 链路重复请求只建仓一次，并可查询相同请求回执。"""
+        import tempfile
+        from pathlib import Path
+        from datetime import datetime
+        from autobuy.runtime import request_id
+        stamp = datetime(2026, 12, 10, 14, 30)
+        rid = request_id("test_a", "2026-12-10", "14:30", "candidate_pool", "000001", True)
+        body = {"strategy": "custom_stock", "quantity": 1, "stocks": ["000001.SZ"],
+                "automatic_source": "candidate_pool", "account_id": "test_a",
+                "signal_time": stamp.isoformat(), "request_id": rid, "simulation_mode": True}
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(config, "DB_PATH", str(Path(directory) / "requests.db")), \
+             patch.object(config, "ENABLE_AUTO_OPERATION", True), \
+             patch.object(config, "is_trade_time", return_value=True), \
+             patch("autobuy.sector.execution.settlement_db.get_account_id", return_value="test_a"), \
+             patch("autobuy.sector.execution.datetime", wraps=datetime) as clock, \
+             patch.object(self.executor, "buy_stock", wraps=self.executor.buy_stock) as buy:
+            clock.now.return_value = stamp
+            first = self.client.post("/api/actions/execute_buy", json=body).get_json()
+            balance = config.SIMULATION_BALANCE
+            second = self.client.post("/api/actions/execute_buy", json=body).get_json()
+            readback = self.client.get("/api/autobuy/requests/" + rid)
+        self.assertEqual(first["orders"][0]["request_id"], rid)
+        self.assertEqual(first["orders"][0]["state"], "submitted")
+        self.assertEqual(second["orders"][0]["order_id"], first["orders"][0]["order_id"])
+        self.assertEqual(readback.status_code, 200)
+        self.assertEqual(readback.get_json()["data"]["request_id"], rid)
+        self.assertEqual(config.SIMULATION_BALANCE, balance)
+        buy.assert_called_once()
+
+    def test_L2_request_query_requires_token(self):
+        with patch.object(config, "WEB_API_TOKEN", "unit-api-token"):
+            response = self.client.get("/api/autobuy/requests/" + "a" * 64)
+        self.assertIn(response.status_code, (401, 403))
+
     def test_L2_sector_automatic_chain(self):
         """尾盘来源经过信号验证后，以自动策略标识完成模拟建仓。"""
         from datetime import datetime

@@ -624,6 +624,7 @@ def get_status():
             'isMonitoring': is_monitoring,  # 顶层兼容返回全局自动操作状态
             'account': account_data,
             'settings': system_settings,
+            'capabilities': {'autobuy_protocol': config.AUTOBUY_PROTOCOL_VERSION},
             'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         })
     except Exception as e:
@@ -784,6 +785,7 @@ def get_trade_records():
                 'external': '外部',
                 'default': '默认',
                 'sector_pullback': '尾盘',
+                'autobuy': '自动买入',
                 'reorder_take_profit_half': '浮盈',
                 'reorder_take_profit_full': '止盈',
                 'reorder_stop_loss': '止损',
@@ -1660,11 +1662,18 @@ def execute_buy():
         # 执行买入
         success_count = 0
         blocked_stocks = []
+        automatic_orders = []
         for stock_code in selected_stocks:
-            if buy_data.get('automatic_source') == 'sector_pullback':
+            if buy_data.get('automatic_source') in ('sector_pullback', 'candidate_pool'):
                 from autobuy.sector.execution import execute_sector_buy
                 order_id = execute_sector_buy(
                     stock_code, buy_data, get_position_manager_instance(), trading_executor)
+                if buy_data.get('request_id'):
+                    from autobuy.request_ledger import read_request
+                    record = read_request(buy_data['request_id'])
+                    automatic_orders.append(record or {
+                        'request_id': buy_data['request_id'], 'stock_code': stock_code,
+                        'state': 'blocked', 'order_id': None})
                 if order_id:
                     success_count += 1
                 else:
@@ -1690,19 +1699,39 @@ def execute_buy():
             if order_id:
                 success_count += 1
         
-        return jsonify({
+        response = {
             'status': 'success',
             'message': f'成功发送{success_count}个买入指令',
             'success_count': success_count,
             'blocked_stocks': blocked_stocks,
             'total_count': len(selected_stocks)
-        })
+        }
+        if automatic_orders:
+            response['orders'] = automatic_orders
+        return jsonify(response)
     except Exception as e:
         logger.error(f"执行买入操作时出错: {str(e)}")
         return jsonify({
             'status': 'error',
             'message': f"执行买入操作失败: {str(e)}"
         }), 500
+
+@app.route('/api/autobuy/requests/<request_id>', methods=['GET'])
+@require_token
+def get_autobuy_request(request_id):
+    """按当前账号只读查询请求结果，未知请求不推断为未提交。"""
+    try:
+        from autobuy.request_ledger import resolve_request
+        record = resolve_request(request_id, trading_executor)
+        if record is None:
+            return jsonify({'status': 'error', 'message': '没有请求记录'}), 404
+        return jsonify({'status': 'success', 'data': record})
+    except ValueError as exc:
+        return jsonify({'status': 'error', 'message': str(exc)}), 400
+    except Exception as exc:
+        logger.warning(f"自动买入请求查询失败: {exc}")
+        return jsonify({'status': 'error', 'message': '请求结果暂不可用'}), 503
+
 
 @app.route('/api/holdings/update', methods=['POST'])
 @require_token

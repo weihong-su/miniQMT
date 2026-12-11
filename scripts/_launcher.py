@@ -1683,6 +1683,7 @@ def cmd_sector_autobuy_menu(_args):
         print("  [1] 功能配置       [2] 缓存预热（仅行情）")
         print("  [3] 模拟启动       [4] 实盘启动（会真实下单）")
         print("  [5] 停止自动买入   [6] 查看状态   [7] 查看日志")
+        print("  [8] 启用无人值守恢复   [9] 停用无人值守恢复   [a] 恢复核验")
         print("  [b] 返回服务管理")
         choice = input("请选择: ").strip().lower()
         if choice in ("b", "q", ""):
@@ -1699,6 +1700,10 @@ def cmd_sector_autobuy_menu(_args):
             cmd_autobuy_status(None)
         elif choice == "7":
             cmd_autobuy_logs(None)
+        elif choice in ("8", "9"):
+            cmd_autobuy_task(argparse.Namespace(enable=choice == "8"))
+        elif choice == "a":
+            cmd_autobuy_recover(None)
         else:
             print("无效选择")
 
@@ -1800,20 +1805,38 @@ def cmd_autobuy_start_simulate(_args) -> int:
 
 
 def cmd_autobuy_stop(_args) -> int:
-    pid = _autobuy_read_pid()
-    if pid and pid_alive(pid):
-        print(f"  停止自动买入服务 (PID={pid})...")
-        subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True)
-        time.sleep(0.5)
-    else:
-        print("  自动买入服务未在运行")
-    _autobuy_pid_file().unlink(missing_ok=True)
+    from autobuy.supervisor import stop
     try:
-        AUTOBUY_STATUS.unlink(missing_ok=True)
-    except OSError:
-        pass
-    print("  ✓ 已停止")
-    return 0
+        print("  正在保存人工停止意图并等待服务退出……")
+        print("  " + stop(PROJECT_ROOT))
+        return 0
+    except (OSError, BlockingIOError, subprocess.SubprocessError) as exc:
+        print(f"  停止尚未确认，已禁止自动恢复: {exc}")
+        return 1
+
+
+def cmd_autobuy_recover(_args):
+    from autobuy.supervisor import recover
+    try:
+        print("  " + recover(PROJECT_ROOT))
+        return 0
+    except (OSError, ValueError, BlockingIOError, subprocess.SubprocessError) as exc:
+        print(f"  恢复核验未完成，保留防重记录: {exc}")
+        return 1
+
+
+def cmd_autobuy_task(args):
+    from autobuy.supervisor import configure_task
+    try:
+        enabled = bool(getattr(args, "enable", False))
+        name = configure_task(PROJECT_ROOT, enabled)
+        print(f"  计划任务{'已启用' if enabled else '已移除'}: {name}")
+        if enabled:
+            print("  当前 Windows 用户登录后每分钟检查；人工停止后不会自动重启。")
+        return 0
+    except (OSError, RuntimeError) as exc:
+        print(f"  计划任务操作未完成: {exc}")
+        return 1
 
 
 def cmd_autobuy_status(_args) -> int:
@@ -1831,7 +1854,28 @@ def cmd_autobuy_status(_args) -> int:
             print(f"  当前策略 : {st.get('strategy', 'candidate_pool')}")
             print(f"  最近触发 : {st.get('last_run')} [{st.get('trigger')}]")
             print(f"  候选/通过 : {st.get('candidates')} / {st.get('passed')}")
-            print(f"  本轮买入 : {st.get('bought')}")
+            phases = {"starting": "启动中", "waiting": "等待任务", "checking": "交易预检",
+                      "prewarming": "数据预热", "scanning": "行情扫描", "candidate_scan": "候选池扫描",
+                      "calendar_refresh": "更新交易日历", "submitting": "提交委托",
+                      "retry_wait": "等待有限重试", "submission_unknown": "提交结果待核对",
+                      "recovery_blocked": "恢复达到上限", "stopped": "已停止", "failed": "异常"}
+            reasons = {"ready": "就绪", "completed": "本轮完成", "failed": "执行失败",
+                       "query_failed": "依赖查询失败", "backend_incompatible": "后端协议不兼容",
+                       "cache_not_ready": "行情缓存未就绪", "account_mismatch": "目标账号不一致",
+                       "automatic_buy_disabled": "自动买入开关关闭", "submission_unknown": "提交结果待核对",
+                       "stopped": "已停止", "recovery_blocked": "恢复达到上限"}
+            print(f"  阶段/结果 : {phases.get(st.get('phase'), st.get('phase'))} / {reasons.get(st.get('status'), st.get('status'))}")
+            print(f"  账号/模式 : {st.get('account')} / {'模拟选股' if st.get('simulation_mode') else '实盘'}")
+            print(f"  心跳/进度 : {st.get('heartbeat_at')} / {st.get('last_progress_at')}")
+            print(f"  下次任务 : {st.get('next_task', '计算中')}")
+            print(f"  模拟选中 : {st.get('simulated', [])}")
+            print(f"  委托提交 : {st.get('submitted', [])}")
+            print(f"  成交确认 : {st.get('confirmed', [])}")
+            print(f"  待核对数 : {st.get('unknown_count', 0)}")
+            print(f"  缓存日期 : {st.get('cache', {}).get('asof')} 就绪={st.get('cache', {}).get('ready', False)}")
+            print(f"  最近维护 : {st.get('last_maintenance')}")
+            if st.get("last_result", {}).get("error"):
+                print(f"  最近错误 : {st['last_result']['error']}")
             print(f"  更新时间 : {st.get('updated_at')}")
         except Exception as e:
             print(f"  读取状态文件失败: {e}")
@@ -1846,10 +1890,12 @@ def cmd_autobuy_logs(_args) -> int:
         print("  启动自动买入服务后会自动生成日志")
         return 0
     try:
-        lines = AUTOBUY_LOG.read_text(encoding="utf-8", errors="replace").splitlines()
-        tail = lines[-40:]
+        with AUTOBUY_LOG.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - 64 * 1024))
+            tail = stream.read().decode("utf-8", errors="replace").splitlines()[-40:]
         print(f"  日志文件: {AUTOBUY_LOG}")
-        print(f"  共 {len(lines)} 行, 显示最后 {len(tail)} 行")
+        print(f"  显示最后 {len(tail)} 行（最多读取末尾 64 KiB）")
         print("=" * 64)
         for line in tail:
             print(f"  {line}")
@@ -2951,6 +2997,9 @@ def main() -> int:
     sub.add_parser("autobuy-log")
     sub.add_parser("autobuy-logs")
     sub.add_parser("autobuy-config")
+    sub.add_parser("autobuy-recover")
+    sp = sub.add_parser("autobuy-task")
+    sp.add_argument("--enable", action="store_true", help="安装恢复任务；省略时卸载")
     sub.add_parser("sector-autobuy")
     sp = sub.add_parser("sector-autobuy-start")
     sp.add_argument("--simulate", action="store_true", help="模拟运行，不发送买入请求")
@@ -2985,6 +3034,8 @@ def main() -> int:
         "autobuy-log":    cmd_autobuy_logs,
         "autobuy-logs":   cmd_autobuy_logs,
         "autobuy-config": cmd_autobuy_config,
+        "autobuy-recover": cmd_autobuy_recover,
+        "autobuy-task": cmd_autobuy_task,
         "sector-autobuy": cmd_sector_autobuy_menu,
         "sector-autobuy-start": cmd_sector_autobuy_start,
         "sector-autobuy-prewarm": cmd_sector_autobuy_prewarm,

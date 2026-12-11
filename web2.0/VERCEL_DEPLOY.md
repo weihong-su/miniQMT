@@ -326,6 +326,14 @@ miniQMT 发布版本由仓库根目录 `release_version.json` 提供，当前为
 `web2.0/package.json` 的 `2.0.0` 是前端包元数据，不用于 miniQMT 发布版本。部署后检查浏览器标题为 `MiniQMT Web2 - v3.9.8`；已安装 PWA 的用户应关闭旧页面并重新打开，必要时刷新以接收新的 Service Worker。web2.0 仍保持只读，配置、交易和运行数据清理使用各自操作入口。
 
 
+### 自动买入与尾盘服务部署边界
+
+Vercel 仅托管浏览器页面；选股、定时预热和恢复任务在 Windows 上运行，由 `miniqmt.bat` → **[2] → [w]** 管理。自动买入进程连接目标账号 Flask，后端需提供 `autobuy_protocol=1`；不要将其 `base_url` 指向仅有兼容查询接口的网关。
+
+交易记录中的 `autobuy` / `sector_pullback` 分别显示“自动买入”/“尾盘”；模拟选股不发送买入请求，也不会因此产生主程序成交流水。自动服务的心跳、缓存和任务阶段从 Windows 控制台查看，网页仍保持只读。
+
+更新后端需重启对应 Flask 和自动买入进程，前端标签更新需重新构建并部署。恢复任务仅在当前 Windows 用户登录后执行，且服从人工停止意图。详见[自动买入](../docs/site/miniqmt/autobuy.md)和[Web API](../docs/site/miniqmt/web-api.md#autobuy-protocol)。
+
 ### 方式 A: GitHub 自动部署（推荐）
 
 ```bash

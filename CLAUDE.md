@@ -240,6 +240,15 @@ Get-Content logs/qmt_trading.log -Wait  # Windows PowerShell
 
 ## 核心架构
 
+### 自动买入常驻边界（2026-12-11）
+
+- `autobuy.app` 持有单实例锁；`runtime.py` 调度并持久化任务，`worker.py` 只读采集行情且不接收交易 Token，交易由服务主进程请求目标 Flask。
+- `candidate_pool` / `sector_pullback` 必须保留自动来源协议校验、稳定请求标识和服务端先占位后提交。未知结果只读核对，禁止删除未知防重记录或盲目重发。
+- `supervisor.py` 核对进程出生标识，持久化人工停止意图优先于恢复；恢复保留账号和模式。当前恢复任务需要 Windows 用户登录。
+- 尾盘预热使用带校验和、口径和参数签名的缓存，检查点不能覆盖上一份完整快照；Windows 原子替换短暂占用使用有限退避。
+- 自有库维护与主程序通过锁和日期标记协调，先备份再分批清理；业务和依赖日志各只有一个写入入口。参数集中在根 `config.py`。
+- 验收见 [无人值守报告](docs/plans/autobuy_unattended_report_20261210.md)：4310 次回归通过，7 天实机连续验收尚未完成。
+
 ### IPC 启动与投递约束（2026-11-27）
 
 - `PositionManager` 必须先建立内存、缓存、版本、信号、委托、刷新、网格及重连状态，再连接交易通道、注册回调，最后启动同步线程。
@@ -828,7 +837,8 @@ monitor.register_thread(
 - `GET /api/sse` - SSE实时推送数据
 
 **交易操作**:
-- `POST /api/actions/execute_buy` - 执行买入 (参数: strategy, quantity, stocks；自动买入模块也复用该路径)
+- `POST /api/actions/execute_buy` - 手动买入或带 `automatic_source` 的统一自动买入校验
+- `GET /api/autobuy/requests/<request_id>` - 当前账号请求回执与只读核对；`GET /api/status` 发布 `capabilities.autobuy_protocol`
 - `POST /api/holdings/update` - 更新持仓参数（止盈标记/最高价/止损价）
 - `POST /api/holdings/stop_profit` - 设置个股「动态止盈止损」开关（参数: stock_code, enabled）
 
@@ -945,7 +955,7 @@ thread_monitor.get_status()
 
 | 组名 | 优先级 | 内容 |
 |------|--------|------|
-| `autobuy` | high | 自动买入候选池/条件检查/防重/HTTP下单 |
+| `autobuy` | high | 候选池/尾盘筛选、来源协议、防重、控制台和常驻恢复 |
 | `system_integration` | critical | 系统集成、无人值守、线程监控 |
 | `stop_profit` | high | 动态止盈止损策略（9个模块） |
 | `grid_signal` | high | 网格信号检测与价格追踪 |
@@ -983,9 +993,9 @@ thread_monitor.get_status()
 | `grid_pause_after_full_exit` | critical | 全仓止盈或止损成交后的同股网格暂停 |
 | `positions_cache` | critical | 持仓缓存失效、版本触发与假空窗口防护 |
 | `settlement_export` | critical | 交割单、快照、净值、手续费及券商导入导出 |
-| `fast` | critical | 快速验证子集（当前配置 60 次模块执行、1541 次用例执行） |
+| `fast` | critical | 快速验证子集（当前配置 60 次模块执行、1546 次用例执行） |
 
-**测试统计（当前配置）**：当前回归配置包含 39 个测试组（含 `fast`）。v3.9.8 发布前于 2026-12-03 使用 Anaconda `python39` 在隔离源码副本执行 `--all-with-fast`：**39 组、180 次模块执行、4188 次用例执行全部通过，0 失败、0 错误、0 跳过，成功率 100%**，耗时 1224.16 秒。次数包含 fast 与专项组的重复覆盖，不等同于源代码行覆盖率。
+**测试统计（当前配置）**：2026-12-10 使用 Anaconda `python39`，在样例账号、模拟模式的隔离源码副本执行 `--all-with-fast`：**39 组、185 次模块执行、4310 次用例执行全部通过，0 失败、0 错误、0 跳过、0 模块加载失败，成功率 100%**，累计耗时 1333.09 秒。次数包含 fast 与专项组的重复覆盖，不等同于唯一用例数或源代码行覆盖率。
 
 ### 编写新测试的规范
 

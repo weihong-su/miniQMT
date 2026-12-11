@@ -26,6 +26,7 @@ web1.0 是 miniQMT 当前的 Flask 直连监控界面，由 `web_server.py` 启�
 | 配置读取/保存 | `GET /api/config`、`POST /api/config/save` |
 | 自动操作总开关 | `POST /api/monitor/start`、`POST /api/monitor/stop` |
 | 买入 | `POST /api/actions/execute_buy` |
+| 自动买入请求回执 | `GET /api/autobuy/requests/<request_id>` |
 | 持仓参数更新 | `POST /api/holdings/update` |
 | 初始化持仓 | `POST /api/initialize_positions`、`POST /api/holdings/init` |
 | SSE 推送 | `GET /api/sse` |
@@ -78,7 +79,15 @@ web1.0 是 miniQMT 当前的 Flask 直连监控界面，由 `web_server.py` 启�
 - MACD 建议显示历史日期；指数刷新失败但有足量合法缓存时明确标注缓存，日线不足时显示不可用原因。
 - 网格悬停中的“买入预算不足”表示剩余 lot 预算无法覆盖计划数量与风险预留价，不会关闭卖出或自动修改会话开关。
 - 固定股数买入按整单数量校验；固定股数卖出可按实际可卖整手裁剪。交易执行器内部自动策略还受单股整体敞口限制，`current_investment=0` 不代表无实际持仓。
-- Web 手动买入沿用手动路径；独立自动买入模块复用该 API，不能把网格门控当作该接口的通用限额。
+- Web 手动买入沿用手动路径；候选池和尾盘自动来源通过 `automatic_source` 进入自动操作/买入开关、账号、信号、持仓及执行器资金预占校验。仅发送 `X-Automatic-Trade` 头不能替代来源协议。
+
+### 自动买入与尾盘服务
+
+成交流水标签新增 `autobuy` →“自动买入”、`sector_pullback` →“尾盘”。独立服务的模拟选中、提交回执与真实成交是不同阶段；网页刷新或没有成交记录均不能证明未知请求未提交。
+
+服务在 `miniqmt.bat` → **[2] → [w]** 配置和管理，页面自动操作开关只控制是否允许自动交易。尾盘页提供预热、模拟/实盘启动、停止、状态/日志及恢复任务注册；恢复需要当前 Windows 用户登录，人工停止后不自动拉起。`GET /api/status` 的 `capabilities.autobuy_protocol=1` 表示后端协议能力，服务自身的心跳和缓存进度在控制台查看。
+
+完整参数与回执语义见[自动来源协议](../docs/site/miniqmt/web-api.md#autobuy-protocol)及[常驻运行](../docs/site/miniqmt/autobuy.md#unattended-runtime)。
 
 ### 更新与重启
 

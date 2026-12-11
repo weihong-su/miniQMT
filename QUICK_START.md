@@ -67,7 +67,7 @@ miniqmt.bat                       # 打开交互式菜单（环境检查/配置�
 python scripts/_launcher.py menu  # 等效命令
 ```
 
-常用入口：`[7]`-`[9]` 启动账号并选择 web1.0/web2.0，`[d]`-`[i]` 管理 XtQuantManager，`[j]`-`[m]` 管理自动买入，`[v]` 以模拟模式启动自动买入，`[n]` 配置 Tushare，`[o]` 配置大QMT 文件 IPC，`[p]` 统一切换 xttrader 直连 / IPC / RPC 交易通道。
+常用入口：`[7]`-`[9]` 启动账号并选择 web1.0/web2.0，`[d]`-`[i]` 管理 XtQuantManager，`[j]`-`[m]` 管理自动买入，`[v]` 以模拟模式启动自动买入，`[2]` → `[w]` 配置尾盘策略、预热和恢复任务，`[n]` 配置 Tushare，`[o]` 配置大QMT 文件 IPC，`[p]` 统一切换 xttrader 直连 / IPC / RPC 交易通道。
 
 也可配置 `launcher.ini` 后双击 `launcher.bat` 直接拉起 `main.py`：
 
@@ -92,6 +92,12 @@ http://localhost:5000          # web1.0 (Flask)，随系统自动启动
 > web2.0 (Vue3 + PWA) 需先构建：`cd web2.0 && npm install && npm run build`，再由 Flask / xtquant_manager 托管，或独立部署到 Vercel。
 
 ---
+
+### 尾盘自动买入首次启用
+
+先启动目标账号 Flask 服务，在 **[2] 服务管理 → [w]** 中完成参数配置和缓存预热，再选择 [3] 模拟启动。尾盘默认 14:30 触发；状态区分“模拟选中”“委托提交”“成交确认”，模拟选股不会发送买入请求。只读预热可单独运行，不需要 Web 服务。
+
+常驻服务会定时补齐缓存、记录心跳，并在非交易时段维护自有库。需要自动恢复时，在尾盘页选择 [8] 注册当前 Windows 用户的恢复任务；[5] 人工停止后不会重新拉起，[9] 仅移除恢复任务。Windows 和 QMT 登录条件仍需满足。详见[自动买入说明](docs/site/miniqmt/autobuy.md#unattended-runtime)。
 
 ### IPC 模式首次核对
 
@@ -180,7 +186,7 @@ python test/run_integration_regression_tests.py --all --verbose        # 详细�
 
 测试报告：`test/integration_test_report.md`
 
-当前发布版本为 **v3.9.8（2026-12-03）**，版本变更见 [版本变更](CHANGELOG.md#398---2026-12-03)。当前回归配置包含 39 个测试组（含 `fast`）。2026-12-03 使用 Anaconda `python39` 在隔离源码副本执行 `--all-with-fast`：**39 组、180 次模块执行、4188 次用例执行全部通过，0 失败、0 错误、0 跳过，成功率 100%**。次数包含 fast 与专项组的重复覆盖，不等同于源代码行覆盖率。
+当前发布版本仍为 **v3.9.8（2026-12-03）**，主分支新增功能记录在 [Unreleased](CHANGELOG.md#unreleased)。2026-12-10 使用 Anaconda `python39`，在样例账号、模拟模式的隔离源码副本执行 `--all-with-fast`：**39 组、185 次模块执行、4310 次用例执行全部通过，0 失败、0 错误、0 跳过、0 模块加载失败，成功率 100%**，累计耗时 1333.09 秒。次数包含 fast 与专项组的重复覆盖，不等同于唯一用例数或源代码行覆盖率。
 
 ### 单个测试文件
 

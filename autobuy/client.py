@@ -8,6 +8,7 @@ miniqmt_autobuy HTTP 客户端。
 from __future__ import annotations
 
 import requests
+import config as main_config
 
 from .config import AutoBuyConfig, get_autobuy_logger
 from .pool import normalize_code
@@ -18,7 +19,10 @@ logger = get_autobuy_logger("autobuy.client")
 class WebClient:
 
     def _sector_get(self, path, params=None):
-        """严格解析尾盘查询，未知响应结构由调用方拒绝。"""
+        """严格解析自动买入查询，停止后不再发起下一次请求。"""
+        stop = getattr(self, "stop_event", None)
+        if stop is not None and stop.is_set():
+            return None
         try:
             resp = requests.get(self.base_url + path, params=params,
                                 headers=self._headers(), timeout=self.timeout)
@@ -31,6 +35,7 @@ class WebClient:
 
     def get_sector_state(self):
         """返回目标账号、持仓和在途买单；任一接口异常返回 None。"""
+        self.last_error = ""
         status = self._sector_get("/api/status")
         positions = self._sector_get("/api/positions", {"version": -1})
         orders = self._sector_get("/api/orders")
@@ -41,6 +46,10 @@ class WebClient:
         rows = rows.get("positions") if isinstance(rows, dict) else rows
         order_rows = orders.get("data")
         if not isinstance(account, dict) or not isinstance(settings, dict):
+            return None
+        if (getattr(self, "runtime", None) is not None and
+                status.get("capabilities", {}).get("autobuy_protocol") != main_config.AUTOBUY_PROTOCOL_VERSION):
+            self.last_error = "backend_incompatible"
             return None
         account_id = str(account.get("id") or "")
         if account_id in ("", "--") or account.get("dataStatus", "fresh") != "fresh":
@@ -68,26 +77,69 @@ class WebClient:
                 pending.add(normalize_code(row["stock_code"]))
         return {"account": account_id, "held": held, "pending": pending, "settings": settings}
 
+    def get_automatic_request(self, request_id):
+        response = self._sector_get("/api/autobuy/requests/" + request_id)
+        record = response.get("data") if response else None
+        return record if isinstance(record, dict) else None
+
     def buy_sector(self, code, signal_time, account_id):
-        """提交尾盘来源；不重试 POST，异常响应视为提交结果未知。"""
+        from .runtime import request_id
+        context = getattr(self, "automatic_context", None) or {}
+        source = context.get("source", "sector_pullback")
+        day = context.get("day", signal_time[:10])
+        slot = context.get("slot", signal_time[11:16])
+        rid = request_id(account_id, day, slot, source, code, context.get("simulation", self.cfg.simulation_mode))
         body = {"strategy": "custom_stock", "quantity": 1, "stocks": [code],
-                "automatic_source": "sector_pullback",
-                "signal_time": signal_time, "account_id": account_id}
+                "automatic_source": source, "signal_time": signal_time,
+                "account_id": account_id, "request_id": rid,
+                "dedup_by_position": context.get("dedup_by_position", True)}
+        if "simulation" in context:
+            body["simulation_mode"] = bool(context["simulation"])
+        runtime = getattr(self, "runtime", None)
+        if runtime is not None:
+            runtime.before_submit(code, rid)
         try:
             resp = requests.post(self.base_url + "/api/actions/execute_buy",
                                  json=body, headers=self._headers(), timeout=self.timeout)
             data = resp.json()
             if not isinstance(data, dict):
-                return False, resp.status_code, {"unknown": True}
+                data = {"unknown": True}
             success = (resp.status_code == 200 and data.get("status") == "success"
                        and type(data.get("success_count")) is int and data["success_count"] == 1)
             if (resp.status_code >= 500 or (resp.status_code == 200 and (
                     data.get("status") not in ("success", "error")
                     or (data.get("status") == "success" and type(data.get("success_count")) is not int)))):
                 data["unknown"] = True
-            return success, resp.status_code, data
+            rows = data.get("orders", [])
+            if not isinstance(rows, list):
+                rows, success, data["unknown"] = [], False, True
+            matched = False
+            for row in rows:
+                if isinstance(row, dict) and row.get("request_id") == rid:
+                    if runtime is not None and row.get("state") in ("submitted", "unknown", "rejected"):
+                        valid = (row.get("account") == account_id and row.get("source") == source
+                                 and normalize_code(row.get("stock_code", "")) == normalize_code(code)
+                                 and row.get("simulation") in (0, 1)
+                                 and bool(row["simulation"]) == bool(context.get("simulation", self.cfg.simulation_mode)))
+                        if not valid:
+                            success, data["unknown"] = False, True
+                            continue
+                    matched = True
+                    if row.get("state") == "unknown":
+                        success, data["unknown"] = False, True
+                    elif row.get("state") == "submitted":
+                        success = True
+                    data["order_id"] = row.get("order_id")
+            if runtime is not None and resp.status_code == 200 and not matched:
+                success, data["unknown"] = False, True
+            http = resp.status_code
         except (requests.RequestException, ValueError) as exc:
-            return False, None, {"unknown": True, "error": str(exc)}
+            success, http, data = False, None, {"unknown": True, "error": str(exc)}
+        data["request_id"] = rid
+        if runtime is not None:
+            runtime.after_submit(code, "submitted" if success else (
+                "unknown" if data.get("unknown") else "rejected"), data)
+        return success, http, data
 
     def __init__(self, cfg: AutoBuyConfig):
         self.cfg = cfg
@@ -106,6 +158,9 @@ class WebClient:
         复用 execute_buy: strategy=custom_stock, quantity=1, stocks=[code]，
         web 端按 config.POSITION_UNIT 决定单笔金额。
         """
+        context = getattr(self, "automatic_context", None)
+        if context:
+            return self.buy_sector(code, context["signal_time"], context["account"])
         url = f"{self.base_url}/api/actions/execute_buy"
         body = {"strategy": "custom_stock", "quantity": 1, "stocks": [code]}
         try:

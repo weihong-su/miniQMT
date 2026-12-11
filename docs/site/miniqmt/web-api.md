@@ -208,7 +208,8 @@ IPC 实盘模式返回下列结构，其他模式下 `ipc` 可为空：
 
 | 方法 | 路径 | 说明 | 🌐 网关 |
 |------|------|------|--------|
-| POST | `/api/actions/execute_buy` | 执行买入（自动买入模块也复用该路径）🔑 需 Token | ❌ |
+| POST | `/api/actions/execute_buy` | 手动或带来源标识的自动买入 🔑 需 Token | ❌ |
+| GET | `/api/autobuy/requests/<request_id>` | 当前账号自动请求回执与只读核对 | ❌ |
 | POST | `/api/holdings/update` | 更新持仓参数（止盈标记/最高价/止损价）🔑 需 Token | ❌ |
 | POST | `/api/holdings/stop_profit` | 设置个股「动态止盈止损」开关（`stock_code`、`enabled`）🔑 需 Token | ❌ |
 
@@ -228,12 +229,52 @@ IPC 实盘模式返回下列结构，其他模式下 `ipc` 可为空：
 !!! note "自动买入限额的入口边界"
     交易执行器内部实盘自动策略（含网格）独立核对单股全持仓及在途预占，门槛为 `MAX_POSITION_VALUE`；未知提交与未同步成交继续保留占用。`M_real` / `manual*` 手动策略不进入该新增门控。
 
-    此 Web 端点沿用 `manual_buy`，独立自动买入模块也复用它。`X-Automatic-Trade: 1` 当前用于受限止损补仓检查，不能视为通用敞口门控开关。调用者须同时核对服务端实际入口和自身策略约束；不能把请求已受理等同于已成交。
+    当前模块的 `candidate_pool` / `sector_pullback` 请求通过 `automatic_source` 进入统一自动买入校验和执行器预占；普通手动请求仍使用 `manual_buy`。单独提供 `X-Automatic-Trade: 1` 不会替代来源协议校验。不能把请求已受理等同于已成交。
 
 !!! note "网关下单走 v1 接口"
-    xtquant_manager 网关模式下，下单使用 `/api/v1/accounts/{account_id}/orders`。web2.0 在网关模式下通过 v1 接口下单，而不是调用 Flask 的 `/api/actions/execute_buy`。
+    调用 xtquant_manager 交易 API 时使用 `/api/v1/accounts/{account_id}/orders`。web2.0 当前保持只读，自动买入进程仍连接账号 Flask 的来源协议，不使用网关交易 URL 替代。
 
-!!! info "模拟模式下的行为差异"
+<a id="autobuy-protocol"></a>
+
+### 自动来源协议与请求回执
+
+独立自动买入进程的两个来源分别为 `candidate_pool`（候选池）和 `sector_pullback`（尾盘共振）。两者仍使用同一个买入 URL，但由 `automatic_source` 进入统一自动校验，调用已有 `TradingExecutor.buy_stock()`；普通手动请求继续经过 `manual_buy()`。
+
+`GET /api/status` 增加后端能力字段：
+
+```json
+{"capabilities": {"autobuy_protocol": 1}}
+```
+
+该字段表示 Flask 后端协议版本，不是独立自动买入进程的存活状态。客户端会同时读取账户状态、完整持仓和委托；任一查询失败或协议不兼容，本轮不提交。运行心跳、缓存准备和任务进度在控制台 [2] → [w] → [6] 查看。
+
+自动请求在原买入参数上增加：
+
+| 字段 | 含义 |
+| --- | --- |
+| `automatic_source` | `candidate_pool` 或 `sector_pullback` |
+| `account_id` | 预检绑定的目标账号 |
+| `signal_time` | ISO 格式信号时间；仍检查时效和对应交易窗口 |
+| `request_id` | 模块按账号、日期、时段、来源、规范证券代码及模式生成的 64 位十六进制标识 |
+| `simulation_mode` | 与目标后端执行模式核对，禁止跨模式复用回执 |
+| `dedup_by_position` | 按策略决定是否排除已持仓股票 |
+
+当前模块每个请求只提交一只股票，`quantity=1`。服务端先检查账号、自动操作/买入开关、信号、持仓和执行器限额，再持久化请求占位并调用交易执行器；同一账号重复请求返回既有结果，不重复下单。请求标识由模块生成，排障时不要手工构造新标识重发。
+
+买入响应保留原有 `success_count` 等字段，并为自动请求增加 `orders` 回执数组。回执包含 `request_id`、`stock_code`、`state`、`order_id`；已有台账记录还包含账号、来源及模式等信息。
+
+| 回执状态 | 解释 |
+| --- | --- |
+| `submitted` | 已有委托提交证据，不能据此认定成交 |
+| `unknown` | 提交结果不明，保留防重并停止后续提交 |
+| `rejected` | 已明确拒绝 |
+| `blocked` | 提交入口被校验拦截，可能尚未建立请求台账 |
+
+使用 `GET /api/autobuy/requests/<request_id>` 按当前 Flask 账号查询回执，遵循同一 Token 认证规则。该查询不发新委托；仅在准确备注、证券、方向及账号证据匹配时核对未知请求。查询到完整成交数量时可附加 `fill_state="filled"`，台账的提交状态仍为 `submitted`。
+
+无记录返回 404，无效标识返回 400，核对暂不可用返回 503。空委托、404 或查询失败都不能作为未知请求允许重发的证据。协议与查询由账号 Flask 提供，XtQuantManager 网关兼容端点当前不能替代该协议。
+
+!!! info "手动买入在主程序模拟模式下的行为差异"
     `ENABLE_SIMULATION_MODE=True` 时该端点的链路为
     `execute_buy` → `manual_buy` → `buy_stock` → `simulate_buy_position`，与实盘相比有三点差异：
 

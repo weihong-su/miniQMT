@@ -49,6 +49,14 @@ IPC 的回调列表在锁内复制、锁外执行；未注册消费者时保留�
 - IPC 的实时行情来自文件适配器；历史日线沿用 Tushare → Mootdx，指数走各源的指数接口，实时和历史健康按目的分别记录。
 - 实盘内部自动策略（含网格）按单股全持仓、在途买入及未同步成交数量核对 `MAX_POSITION_VALUE`。未知买入结果保留预占，不重发；网格另保留 lot 成本预算。Web 手动买入路径的边界见 [Web API](web-api.md)。
 
+### 自动买入常驻与恢复
+
+独立 `autobuy.app` 持有单实例锁，调度候选池或尾盘共振；可回收行情子进程负责预热和扫描，主进程负责心跳、任务持久化、审计及 Flask 提交。来源请求经账号、开关、信号、持仓与资金预占校验，服务端先记录请求再调用原执行器，提交结果不明时只读对账。
+
+缓存使用版本、日期、参数签名和校验和，增量检查点与上一份完整快照用于中断恢复。自动买入库在非交易时段独立维护，主程序共用维护锁与日期标记；真实成功和未知防重历史保留。
+
+Windows 用户登录后的恢复任务检查心跳与阶段超时，只回收出生标识匹配的进程，并服从人工停止意图。具体状态、预算和 API 见[常驻运行](autobuy.md#unattended-runtime)及[来源协议](web-api.md#autobuy-protocol)。
+
 ### 外部成交补账
 
 在 QMT 客户端手工下单、或其他程序用同一账号交易时，本机会收到成交回报但匹配不到本机 `pending_orders`。此时走 `_record_external_trade_after_callback()`：以 `strategy='external'` 补写 `trade_records`，并把 `last_position_update_time` 归零，强制下一轮持仓监控立刻重新拉取 QMT 持仓（而不是等 `QMT_POSITION_QUERY_INTERVAL` 到期）。
@@ -75,7 +83,7 @@ IPC 的回调列表在锁内复制、锁外执行；未注册消费者时保留�
 | Web 服务 | RESTful API | 持续 | — |
 | 心跳日志 | 定期输出系统运行状态 | 30 分钟 | `ENABLE_HEARTBEAT_LOG` |
 | 盘前同步 | 重新初始化 xtquant | 每日 9:25 | `ENABLE_PREMARKET_XTQUANT_REINIT` |
-| 自动买入 | 候选池筛选与 Web API 买入 | 独立进程定时触发 | `autobuy/miniqmt_autobuy.cfg` |
+| 自动买入 | 候选池/尾盘筛选、预热、心跳和 Flask 自动来源提交 | 独立进程；5 秒调度检查、30 秒心跳 | `autobuy/miniqmt_autobuy.cfg` + 根 `config.py` |
 
 ---
 

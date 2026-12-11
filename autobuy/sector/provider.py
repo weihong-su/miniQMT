@@ -2,9 +2,13 @@
 
 import config
 import trade_calendar
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from datetime import datetime, timedelta
 import logging
+import hashlib
+import json
+import shutil
+from pathlib import Path
 import os
 import pickle
 import threading
@@ -115,6 +119,9 @@ class MootdxProvider:
         self._history_cache: Dict[str, pd.DataFrame] = {}
         self._history_cache_loaded = False
         self._cache_dirty = False
+        self._cache_lock = threading.RLock()
+        self._cache_context = None
+        self.progress = lambda phase, completed, total: None
 
     def _create_worker_adapter(self):
         from mootdx.quotes import StdQuotes, TdxHq_API
@@ -174,44 +181,100 @@ class MootdxProvider:
             self._all_adapters.clear()
         self._tls = threading.local()
 
-    def load_history_cache(self) -> None:
+    def load_history_cache(self):
         if self._history_cache_loaded:
             return
         self._history_cache_loaded = True
-        path = self.cfg.scan.history_cache_path
-        if path and os.path.exists(path):
+        from autobuy.runtime import read_json
+        for path in (self.cfg.scan.history_cache_path, self.cfg.scan.history_cache_path + ".previous"):
+            if not os.path.exists(path):
+                continue
             try:
-                with open(path, "rb") as f:
-                    obj = pickle.load(f)
-                if isinstance(obj, dict):
-                    self._history_cache = obj
-                    logger.info("Loaded T-1 daily history cache: %d stocks from %s", len(obj), path)
-                    return
-            except Exception as e:
-                logger.warning("Failed to load history cache %s: %s", path, e)
+                payload = Path(path).read_bytes()
+                meta = read_json(path + ".meta.json")
+                from autobuy.runtime import cache_signature
+                if os.path.exists(path + ".meta.json") and (
+                        meta.get("schema_version") != config.AUTOBUY_CACHE_SCHEMA_VERSION
+                        or meta.get("volume_unit") != "shares"
+                        or meta.get("data_signature") != cache_signature(self.cfg)
+                        or hashlib.sha256(payload).hexdigest() != meta.get("sha256")):
+                    raise ValueError("缓存版本或校验和不一致")
+                obj = pickle.loads(payload)
+                if not isinstance(obj, dict) or not all(isinstance(df, pd.DataFrame) for df in obj.values()):
+                    raise ValueError("缓存结构无效")
+                self._history_cache = obj
+                logger.info("已载入历史缓存: 股票=%s 校验=%s", len(obj), "通过" if meta else "待升级")
+                return
+            except Exception as exc:
+                logger.warning("历史缓存不可用，尝试上一份完整快照: %s", exc)
 
-    def save_history_cache(self) -> None:
-        if not self._cache_dirty:
-            return
-        path = self.cfg.scan.history_cache_path
-        if not path:
-            return
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp_path = path + ".tmp"
-        try:
-            with open(tmp_path, "wb") as f:
-                pickle.dump(self._history_cache, f, protocol=pickle.HIGHEST_PROTOCOL)
-            os.replace(tmp_path, path)
-            self._cache_dirty = False
-            logger.info("Saved T-1 history cache (%d stocks) -> %s", len(self._history_cache), path)
-        except Exception as e:
-            logger.warning("Failed saving history cache: %s", e)
+    def save_history_cache(self):
+        from autobuy.runtime import write_json, cache_signature
+        with self._cache_lock:
+            if not self._cache_dirty:
+                return
+            path = self.cfg.scan.history_cache_path
+            if not path:
+                return
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            payload = pickle.dumps(self._history_cache, protocol=pickle.HIGHEST_PROTOCOL)
+            meta = {"schema_version": config.AUTOBUY_CACHE_SCHEMA_VERSION,
+                    "sha256": hashlib.sha256(payload).hexdigest(), "volume_unit": "shares",
+                    "data_signature": cache_signature(self.cfg), "ready": False,
+                    "updated_at": datetime.now().isoformat()}
+            if self._cache_context:
+                meta.update(self._cache_context)
+            temporary = path + "." + str(os.getpid()) + ".tmp"
+            try:
+                with open(temporary, "wb") as stream:
+                    stream.write(payload)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                if os.path.exists(path) and os.path.exists(path + ".meta.json"):
+                    current = Path(path).read_bytes()
+                    from autobuy.locking import read_json
+                    prior = read_json(path + ".meta.json")
+                    if prior.get("ready") is True and hashlib.sha256(current).hexdigest() == prior.get("sha256"):
+                        shutil.copyfile(path, path + ".previous.tmp")
+                        os.replace(path + ".previous.tmp", path + ".previous")
+                        write_json(path + ".previous.meta.json", prior)
+                os.replace(temporary, path)
+                write_json(path + ".meta.json", meta)
+                self._cache_dirty = False
+            finally:
+                if os.path.exists(temporary):
+                    os.remove(temporary)
+
+    def _bounded(self, pool, fn, items):
+        """限制在途任务数量，截止后不再提交新的行情请求。"""
+        iterator = iter(items)
+        pending = set()
+        for _ in range(self.cfg.scan.max_workers * config.AUTOBUY_INFLIGHT_FACTOR):
+            item = next(iterator, None)
+            if item is None:
+                break
+            pending.add(pool.submit(fn, item))
+        while pending:
+            if time.monotonic() >= self.deadline:
+                for future in pending:
+                    future.cancel()
+                raise TimeoutError("行情采集已达到截止时间")
+            done, pending = wait(pending, timeout=config.AUTOBUY_WORKER_POLL_SECONDS,
+                                 return_when=FIRST_COMPLETED)
+            for future in done:
+                yield future
+                item = next(iterator, None)
+                if item is not None:
+                    pending.add(pool.submit(fn, item))
 
     def discover_universes(self) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
 
         adp = self._get_adapter()
+        self.progress("universe", 0, 2)
         sh_df = adp.stocks(market=1)
+        self.progress("universe", 1, 2)
         sz_df = adp.stocks(market=0)
+        self.progress("universe", 2, 2)
 
         for d in (sh_df, sz_df):
             d["code"] = d["code"].astype(str).str.strip()
@@ -386,8 +449,7 @@ class MootdxProvider:
             return sec_code, self.fetch_index_daily(sec_code, count=self.cfg.scan.kline_count)
 
         with ThreadPoolExecutor(max_workers=self.cfg.scan.max_workers) as pool:
-            futs = [pool.submit(_fetch_one, s["sector_code"]) for s in sectors]
-            for fut in as_completed(futs):
+            for fut in self._bounded(pool, _fetch_one, (s["sector_code"] for s in sectors)):
                 try:
                     sc, df = fut.result()
                     if not df.empty:
@@ -395,6 +457,7 @@ class MootdxProvider:
                 except Exception as e:
                     logger.debug("Sector fetch error: %s", e)
 
+        self.progress("sectors", len(results), len(sectors))
         logger.info("Fetched %d/%d sector indices in %.2fs", len(results), len(sectors), time.time() - t0)
         return results
 
@@ -435,8 +498,7 @@ class MootdxProvider:
             return rows
 
         with ThreadPoolExecutor(max_workers=self.cfg.scan.max_workers) as pool:
-            futs = [pool.submit(_fetch_batch, b) for b in batches]
-            for fut in as_completed(futs):
+            for fut in self._bounded(pool, _fetch_batch, batches):
                 for c6, q in fut.result():
                     quotes_map[c6] = q
 
@@ -475,6 +537,8 @@ class MootdxProvider:
         all_codes = sorted(stock_names.keys())
         today_str = now_dt.strftime("%Y-%m-%d")
         previous_date = trade_calendar.previous_trading_day(now_dt).strftime("%Y-%m-%d")
+        from autobuy.runtime import completed_day
+        expected_date = completed_day(now_dt)
         stats: Dict[str, Any] = {
             "total_eligible_stocks": len(all_codes),
             "live_quotes_active": False,
@@ -539,7 +603,7 @@ class MootdxProvider:
                     continue
             elif (not live_active) and cached is not None and len(cached) >= 65:
                 cache_last_date = str(cached["date"].iloc[-1])
-                if cache_last_date >= latest_bench_date:
+                if cache_last_date == expected_date:
                     result_dfs[code] = cached
                     stats["cache_hits"] += 1
                     continue
@@ -551,7 +615,7 @@ class MootdxProvider:
         if need_fetch:
             t_net = time.time()
             k_cnt = self.cfg.scan.kline_count
-            cache_lock = threading.Lock()
+            cache_lock = self._cache_lock
 
             def _fetch_stock(code: str) -> Tuple[str, Optional[pd.DataFrame]]:
                 df = self.fetch_stock_daily(code, k_cnt)
@@ -565,33 +629,54 @@ class MootdxProvider:
                 if cdf.empty:
                     return code, None
                 to_cache = (cdf if cache_today else cdf[cdf["date"] < today_str]).tail(k_cnt).reset_index(drop=True)
-                if len(to_cache) >= 60:
+                if len(to_cache) > 0:
                     with cache_lock:
                         self._history_cache[code] = to_cache
                         self._cache_dirty = True
                 return code, cdf
 
             with ThreadPoolExecutor(max_workers=self.cfg.scan.max_workers) as pool:
-                futs = [pool.submit(_fetch_stock, c) for c in need_fetch]
-                for fut in as_completed(futs):
+                for index, fut in enumerate(self._bounded(pool, _fetch_stock, need_fetch), 1):
                     try:
                         c6, cdf = fut.result()
                         if cdf is not None and not cdf.empty:
                             result_dfs[c6] = cdf
                     except Exception:
-                        continue
+                        pass
+                    self.progress("stocks", index, len(need_fetch))
+                    if index % config.AUTOBUY_CACHE_CHECKPOINT_STOCKS == 0:
+                        self.save_history_cache()
 
             logger.info(
                 "Parallel fetched %d stocks (%d valid) via Mootdx in %.2fs",
                 len(need_fetch), len(result_dfs) - stats["cache_hits"], time.time() - t_net,
             )
 
+        active = set(all_codes)
+        cutoff = (now_dt - timedelta(days=config.AUTOBUY_CACHE_ORPHAN_DAYS)).strftime("%Y-%m-%d")
+        with self._cache_lock:
+            for code in list(self._history_cache):
+                frame = self._history_cache[code]
+                if code not in active and (frame.empty or str(frame["date"].iloc[-1]) < cutoff):
+                    del self._history_cache[code]
+            ready = sum(1 for code in all_codes if code in self._history_cache
+                        and len(self._history_cache[code]) >= 65
+                        and str(self._history_cache[code]["date"].iloc[-1]) == expected_date)
+            insufficient = sum(1 for code in all_codes if code in self._history_cache
+                               and len(self._history_cache[code]) < 65)
+            coverage = ready / max(1, len(all_codes) - insufficient)
+            self._cache_context = {"asof": expected_date, "eligible": len(all_codes),
+                "ready_stocks": ready, "insufficient_history": insufficient,
+                "missing_stocks": max(0, len(all_codes) - ready - insufficient),
+                "coverage": coverage, "ready": bool(all_codes) and
+                coverage >= config.AUTOBUY_CACHE_MIN_COVERAGE_RATIO and time.monotonic() < self.deadline}
+            self._cache_dirty = True
         self.save_history_cache()
         stats["valid_stocks"] = len(result_dfs)
         stats["timed_out"] = time.monotonic() >= self.deadline
         return result_dfs, stats
 
-    def prewarm_history_cache(self) -> Dict[str, Any]:
+    def prewarm_history_cache(self, now_dt=None) -> Dict[str, Any]:
         self.deadline = time.monotonic() + self.cfg.scan.timeout_seconds
         t0 = time.time()
         benchmarks = self.fetch_benchmarks()
@@ -600,7 +685,7 @@ class MootdxProvider:
         _, stats = self.fetch_stocks_daily_fast(
             stock_names=stock_names,
             latest_bench_date=latest_date,
-            now_dt=datetime.now(),
+            now_dt=now_dt or datetime.now(),
             is_live_intraday=False,
         )
         stats["latest_bench_date"] = latest_date

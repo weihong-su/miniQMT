@@ -15,12 +15,13 @@ logger = get_autobuy_logger("autobuy.sector")
 
 
 class SectorAutoBuy:
-    def __init__(self, web_cfg, store, client, cfg=None, scanner=None, clock=None):
+    def __init__(self, web_cfg, store, client, cfg=None, scanner=None, clock=None, runtime=None):
         self.cfg = cfg or AppConfig()
         self.simulation = bool(web_cfg.simulation_mode or self.cfg.autobuy.simulation_mode)
         self.store, self.client = store, client
         self.scanner = scanner
-        self.clock = clock or datetime.now
+        self.runtime = runtime
+        self.clock = clock or (runtime.clock if runtime is not None else datetime.now)
         self.store.init_sector_tables()
         self._seen = set()
 
@@ -33,7 +34,7 @@ class SectorAutoBuy:
         self._seen = {key}
         return self.run("daily-" + slot)
 
-    def run(self, trigger):
+    def run(self, trigger, initial_state=None):
         now = self.clock()
         day = now.strftime("%Y-%m-%d")
         slot = find_slot(now, self.cfg)
@@ -43,7 +44,7 @@ class SectorAutoBuy:
                    "selected_stocks": [], "status": "skipped_off_hours"}
         if slot is None or not trade_calendar.is_trading_day(now):
             return summary
-        state = self.client.get_sector_state()
+        state = initial_state if initial_state is not None else self.client.get_sector_state()
         if state is None:
             summary["status"] = "query_failed"
             return summary
@@ -59,12 +60,15 @@ class SectorAutoBuy:
         if not self.simulation and settings.get("simulationMode") is not False:
             summary["status"] = "target_mode_mismatch"
             return summary
-        if not self.store.claim_sector_run(account, day, slot, self.simulation):
+        if not self.store.claim_sector_run(account, day, slot, self.simulation, retry=self.runtime is not None):
             summary["status"] = "duplicate_slot"
             return summary
         scanner = self.scanner or MarketPullbackScanner(self.cfg)
         try:
-            report = scanner.run_scan(now_dt=now, is_live_intraday=True)
+            if self.runtime is not None:
+                report = self.runtime.worker("scan", now=now, timeout=self.runtime.scan_budget())
+            else:
+                report = scanner.run_scan(now_dt=now, is_live_intraday=True)
             summary.update(candidates=len(report.stock_candidates), checked=report.stocks_scanned,
                            elapsed_seconds=report.elapsed_seconds, account=account,
                            provider_stats=report.provider_stats)
@@ -115,8 +119,9 @@ class SectorAutoBuy:
                 if self.simulation:
                     status, result = "simulated", {"simulated": True}
                 else:
-                    self.store.record_sector_attempt(
-                        account, code, day, slot, False, "unknown", {})
+                    if self.runtime is None:
+                        self.store.record_sector_attempt(
+                            account, code, day, slot, False, "unknown", {})
                     ok, http, result = self.client.buy_sector(cand.xt_code, now.isoformat(), account)
                     status = "submitted" if ok else ("unknown" if result.get("unknown") else "rejected")
                     result = dict(result, http_status=http)
@@ -136,5 +141,5 @@ class SectorAutoBuy:
             self.store.finish_sector_run(account, day, slot, self.simulation, summary)
             if self.scanner is None:
                 scanner.close()
-            logger.info("尾盘结果: 状态=%s 入选=%s 已提交=%s 模拟=%s",
+            logger.info("尾盘结果: 状态=%s 入选=%s 结果列表=%s 模拟=%s",
                         summary["status"], summary["passed"], summary["bought"], self.simulation)

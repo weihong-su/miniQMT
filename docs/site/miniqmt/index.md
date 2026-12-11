@@ -2,7 +2,7 @@
 
 基于迅投 QMT API 的**无人值守量化交易系统**，集成自动化交易策略执行、智能持仓管理、动态止盈止损和网格交易。
 
-当前版本：**v3.9.8（2026-12-03）**。主要变更见[版本日志](../changelog.md)，IPC 部署见[文件 IPC](qmt-ipc-fallback.md)，长期运行维护见[无人值守运行](unattended.md#runtime-retention)。
+当前发布版本：**v3.9.8（2026-12-03）**；主分支新增尾盘共振和[自动买入常驻恢复](autobuy.md#unattended-runtime)，记录于 Unreleased。主要变更见[版本日志](../changelog.md)，IPC 部署见[文件 IPC](qmt-ipc-fallback.md)，长期运行维护见[无人值守运行](unattended.md#runtime-retention)。
 
 ## 核心特性
 
@@ -12,7 +12,7 @@
 - **智能网格交易** — 自动低吸高抛，支持回调触发、多档位、风险分级、全仓止盈后暂停同股网格和 LIFO 真实盈亏账本
 - **北交所代码支持** — `.BJ` / `BJ.` / 裸 `920xxx` 自动归一，交易、行情、Web 与 IPC/RPC 路径一致识别
 - **Web API 统一鉴权** — web1.0 配置 `QMT_API_TOKEN` 后所有 `/api/*`（含 GET/SSE）需 Token，公网模式可 fail-closed
-- **自动买入模块** — 独立进程从候选池筛选标的，复用 Web 买入 API 下单
+- **自动买入模块** — 候选池与尾盘共振选股，定时预热、持久化防重、心跳和恢复控制，复用 Flask 自动买入校验
 - **Web 监控界面** — 实时持仓、资产、日志查看，端口 5000
 - **交易通道四选一** — 默认 xttrader 直连，控制台可切换直连/IPC/RPC
 - **行情源健康评分** — 内存观察 xtdata/Mootdx 成功率、延迟、新鲜度，作为数据质量门禁
@@ -75,7 +75,7 @@ python main.py
 - [配置参考](configuration.md) — 所有可配置参数详解
 - [止盈止损](stop-profit-loss.md) — 动态止盈止损策略
 - [网格交易](grid-trading.md) — 网格交易功能使用指南
-- [自动买入](autobuy.md) — 候选池筛选、指数门禁、防重买入、调度与复盘
+- [自动买入](autobuy.md) — 候选池/尾盘筛选、缓存预热、请求防重、常驻恢复与复盘
 - [大QMT文件 IPC](qmt-ipc-fallback.md) — xttrader 失效时的大QMT降级交易通道
 - [大QMT RPC Redis 部署](qmt-rpc-redis-setup.md) — RPC 交易通道的 Redis 安装与配置
 - [QMT order_id 匹配](qmt-order-id-matching.md) — 异步下单 `seq -> order_id` 调试、实盘验证和防重复下单

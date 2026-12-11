@@ -205,7 +205,7 @@ flowchart TD
     IPC `ready`、`trading_ready`、账户来源时间与单股行情时效分别校验；午休 / 收盘的参考行情不等于断连。新文件时间不能替代来源时间。资产等式为可用 + 冻结 + 持仓市值，偏差只告警，不反推现金，也不关闭全局开关。
 
 !!! note "内部自动买入与网格预算"
-    `MAX_POSITION_VALUE` 默认 70,000 元，交易执行器内部实盘自动策略（含网格）将全持仓、在途买入和未同步成交增量一起核对；未知提交继续保留预占。它与单会话 lot 成本预算 `max_investment` 是两道约束，`current_investment=0` 不代表没有持仓。Web 手动路径及复用该路径的独立自动买入服务不应被视为已经自动获得相同入口门控，详见 [Web API](web-api.md)。
+    `MAX_POSITION_VALUE` 默认 70,000 元，实盘自动策略（含网格、候选池及尾盘自动来源）将全持仓、在途买入和未同步成交增量一起核对；未知提交继续保留预占。它与单会话 lot 成本预算 `max_investment` 是两道约束，`current_investment=0` 不代表没有持仓。普通 Web 手动请求仍走手动入口；独立自动服务通过来源协议进入自动执行校验，详见 [Web API](web-api.md#autobuy-protocol)。
 
 !!! note "MACD 必需历史"
     `MACD_ADVICE_MIN_HISTORY_BARS=60` 为建议计算要求的最少合法日线。指数日线走统一历史源策略；足量缓存显示原日期，不足则返回不可用。当前 `MACD_ADVICE_CACHE_TTL=300` 秒。
@@ -493,7 +493,7 @@ miniQMT 内部统一使用 `000001.SZ` / `600036.SH` / `920118.BJ` 格式。用�
 | `XQM_LOG_FILE` | `"logs/xqm_manager.log"` | XtQuantManager 批处理重定向日志路径 |
 | `XQM_LOG_MAX_SIZE` | `10 MB` | XtQuantManager 日志轮转阈值 |
 | `XQM_LOG_BACKUP_COUNT` | `5` | XtQuantManager 日志备份数量 |
-| `LOG_CLEANUP_PROTECTED_NAMES` | `("qmt_trading.log", "miniqmt_autobuy.log", "xqm_manager.log")` | 定时日志清理受保护的活动主日志文件名（连同 `account_*.log` 一并跳过，仅清理历史轮转副本；文件占用降级为 WARNING 并保留完整路径与异常） |
+| `LOG_CLEANUP_PROTECTED_NAMES` | `("qmt_trading.log", "miniqmt_autobuy.log", "miniqmt_autobuy_core.log", "xqm_manager.log")` | 定时日志清理受保护的活动主日志文件名（连同 `account_*.log` 一并跳过，仅清理历史轮转副本；文件占用降级为 WARNING 并保留完整路径与异常） |
 
 主交易日志 `logs/qmt_trading.log` 仍由 `logger.py` 的 `RotatingFileHandler` 管理；上述 `XQM_LOG_*` 只处理 `xqm_manager.bat` / 独立网关进程追加写入的普通日志文件。
 
@@ -580,17 +580,39 @@ miniQMT 内部统一使用 `000001.SZ` / `600036.SH` / `920118.BJ` 格式。用�
 
 ## 自动买入配置
 
-自动买入模块使用独立配置文件 `autobuy/miniqmt_autobuy.cfg`，不放在 `config.py` 中。与主程序相关联的配置主要有：
+原候选池筛选使用 `autobuy/miniqmt_autobuy.cfg`；尾盘策略使用根 `config.py` 的 `SECTOR_AUTOBUY_CONFIG`，无人值守预算使用同文件的 `AUTOBUY_*`。尾盘控制台支持的选项保存到 `.env`，环境变量优先，重启后生效。
 
 | 参数 | 位置 | 说明 |
 |------|------|------|
 | `POSITION_UNIT` | `config.py` | 自动买入最终复用 Web 买入 API，单笔金额沿用主程序买入金额 |
-| `QMT_API_TOKEN` | 环境变量 | 若 Flask Web 开启 Token，需同步写入 `[web].api_token` |
+| `QMT_API_TOKEN` | 环境变量 / 项目 `.env` | `[web].api_token` 留空时自动读取，与目标 Flask 凭据一致 |
 | `[web].base_url` | `autobuy/miniqmt_autobuy.cfg` | 目标账号 Web 服务地址，多账号时按端口切换 |
 | `[risk].max_buys_per_run` | `autobuy/miniqmt_autobuy.cfg` | 单次触发最多买入数量 |
 | `[schedule].only_trade_time` | `autobuy/miniqmt_autobuy.cfg` | 使用真实市场时段判断，区别于模拟模式下恒为 True 的 `is_trade_time()` |
 
-完整说明见[自动买入模块](autobuy.md)。
+### 尾盘与常驻参数
+
+| 参数 | 默认值 | 用途 |
+| --- | --- | --- |
+| `MINIQMT_AUTOBUY_STRATEGY` | `candidate_pool` | 选择 `candidate_pool` / `sector_pullback` |
+| `SECTOR_AUTOBUY_TIME` / `SECTOR_AUTOBUY_WINDOW_MINUTES` | `14:30` / `15` | 尾盘时点与窗口 |
+| `SECTOR_AUTOBUY_TOP_N` / `SECTOR_AUTOBUY_MAX_PER_SECTOR` | `3` / `1` | 每轮数量与行业上限 |
+| `SECTOR_AUTOBUY_SIMULATION_MODE` | `true` | 尾盘默认模拟；控制台启动显式传递模式 |
+| `AUTOBUY_ENABLE_AUTOMATIC_PREWARM` | `true` | 环境变量可关闭自动预热 |
+| `AUTOBUY_PREWARM_TIMES` / `AUTOBUY_PREWARM_CUTOFF` | `08:50,13:40,15:40` / `14:20` | 交易日缓存检查时点及盘中截止 |
+| `AUTOBUY_HEARTBEAT_SECONDS` / `AUTOBUY_SUMMARY_SECONDS` | `30` / `1800` | 状态心跳和日志摘要间隔 |
+| `AUTOBUY_MAX_RETRIES` / `AUTOBUY_RETRY_SECONDS` | `3` / `(15,30,60)` | 未提交故障的最大重试次数与退避秒数 |
+| `AUTOBUY_WORKER_TIMEOUT_SECONDS` / `AUTOBUY_STOP_TIMEOUT_SECONDS` | `300` / `15` | 通用行情任务与优雅停止超时；尾盘采集另受扫描上限和信号时效限制 |
+| `AUTOBUY_STATUS_STALE_SECONDS` | `90` | 恢复检查的心跳过期阈值 |
+| `AUTOBUY_RECOVERY_MAX_STARTS` / `AUTOBUY_RECOVERY_WINDOW_SECONDS` | `3` / `600` | 自动恢复频率上限 |
+| `AUTOBUY_LOG_MAX_BYTES` / `AUTOBUY_LOG_BACKUP_COUNT` | `3 MiB` / `3` | 业务、依赖日志各自的轮转预算 |
+| `AUTOBUY_MARKET_CACHE_MAX_BYTES` | `256 MiB` | 独立候选池行情库的空闲回收阈值 |
+| `AUTOBUY_CACHE_CHECKPOINT_STOCKS` / `AUTOBUY_CACHE_MIN_COVERAGE_RATIO` | `100` / `0.99` | 缓存检查点与最低覆盖率，覆盖率剔除正常历史不足股票 |
+| `AUTOBUY_BACKUP_KEEP` / `AUTOBUY_RUN_RETENTION_DAYS` | `7` / `180` | 自有库维护备份份数及完成摘要保留天数 |
+| `AUTOBUY_ATOMIC_RETRY_SECONDS` | `(0.02,0.05,0.1,0.2)` | Windows 原子替换短暂占用退避 |
+
+恢复使用保存的业务配置，Token 从当前配置读取；修改筛选参数后应人工停止并重启。常驻交易仍严格检查真实时段；不能用模拟/调试开关强行触发盘外自动买入。完整字段及操作见[自动买入模块](autobuy.md)。
+
 
 ---
 

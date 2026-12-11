@@ -8,16 +8,16 @@
 
 ```
 python -m autobuy.app  (独立进程, 由 miniqmt.bat [j] 启动)
-  ├ 调度循环(每30s tick, 双触发: daily / interval / both)
+  ├ 常驻调度(每5s检查任务，30s心跳，daily / interval / both)
   ├ 候选池筛选(多表并集)          ── 读 ──► C:\github-repo\stockquant\chan.db
   ├ 大盘指数门禁                  ── 读 ──► 999999 / 399001 / 399005 日线 MA5
   ├ 防重过滤(前置)                ── 读 ──► 运行中 web /api/positions
-  ├ 洗牌 + 惰性条件检查(命中即停)  ── import ──► data_manager / xtdata (进程内自取行情)
+  ├ 洗牌 + 惰性条件检查(命中即停)  ── 子进程 ──► data_manager / xtdata
   └ HTTP 下单 + 记录              ── POST ──► 运行中 web /api/actions/execute_buy
                                   ── 读写 ──► data/autobuy.db (买入历史/决策日志)
 ```
 
-**下单严格复用 web API**;行情/指标在 autobuy 进程内自取(web 无通用行情查询端点,xtdata 为 C/S 架构,多进程取数互不冲突)。
+**下单严格复用 web API**；行情和指标由可回收的只读子进程采集，服务主进程负责审计与提交。
 
 ## 候选池口径(重要)
 
@@ -43,9 +43,8 @@ A 股法定节假日(春节/国庆等连休 5~9 天)不能按"周一至周五"�
 - **唯一来源**:根目录 `trade_calendar.py`,全仓库(主程序 + autobuy)共用同一份日历与同一套
   判定函数,autobuy 不再自带实现
 - **数据源**:Tushare `trade_cal`(SSE),复用项目已有的 `TUSHARE_TOKEN`,不引入新依赖
-- **启动刷新**:进程启动时**无条件**拉取一次并写入 `data/trade_calendar.db`
-  (回看 30 天 + 前推 370 天)。服务可能连续运行数周,长假前必须拿到新日历
-- **运行期**:只读本地缓存,不联网
+- **常驻刷新**：行情子进程定期更新共享的 `data/trade_calendar.db`，失败保留旧权威缓存并显示降级。
+- **交易判定**：读取本地缓存；交易窗口不追赶日历与预热任务。
 - **降级**:取数失败或日期在缓存覆盖范围外时退化为"周一至周五",日志打 WARNING。
   取数失败**不写缓存**,已有的权威日历不会被近似值覆盖;降级时宁可多跑一轮,
   也不因为日历缺失而漏买
@@ -117,7 +116,7 @@ python -m autobuy.app --simulate            # 持续调度试跑
 ```
 
 - 模拟买入记入 `buy_history` 并标记 `is_simulation=1`,日志打 `[模拟] 应买入 ...`
-- **模拟记录不参与防重**:试跑不会挡住当天该股的真实买入,可反复试跑不污染实盘风控
+- **模拟记录不参与实盘历史防重**：试跑不会挡住当天该股的真实买入；同一交易日、同一时段的执行占位仍防止重复运行。
 - 状态文件 `data/.autobuy_status.json` 含 `simulation_mode` 字段,`[l]` 查看状态时可辨识
 
 ### [web] 下单通道
@@ -161,7 +160,7 @@ python -m autobuy.app --simulate            # 持续调度试跑
 
 主程序的定时维护默认保留 `decision_log` 90 天，失败或模拟买入尝试同样保留 90 天。成功实盘买入历史继续保留，确保 `dedup_window_days=-1` 的永久防重语义不变。
 
-这些参数位于根目录 `config.py`，不属于自动买入筛选配置。单独运行自动买入时仍应安排主程序维护或使用默认预览的 `scripts/cleanup_runtime_artifacts.py` 核对，完整步骤见[无人值守运行](../docs/site/miniqmt/unattended.md#runtime-retention)。
+这些参数位于根目录 `config.py`。常驻自动买入服务独立调度数据库维护，与主程序通过维护锁和日期标记协调；先备份，再按保留策略清理，保护真实成功与未知提交的防重记录。
 
 ## 端到端验证
 
@@ -242,7 +241,17 @@ miniqmt.bat autobuy-stop
 `data/autobuy.db` 中新增 `sector_runs`、`sector_attempts`，按账号、
 交易日、触发时段和模拟模式隔离；原 `decision_log` 保存评分与跳过原因。
 同一时段重启不会补买，模拟记录不影响实盘去重。HTTP 超时或响应不完整
-记为 `unknown`，停止后续提交，并持续拦截该股，须先人工核对真实委托。
+记为 `unknown`，停止后续提交，并持续拦截该股；常驻服务只读核对准确关联的委托，无可靠证据时仍须人工核对。
 `submitted` 表示请求提交成功，成交与止盈止损由主程序继续管理。
 
 回归测试：`python test/run_integration_regression_tests.py --group autobuy`。
+
+## 无人值守运行
+
+尾盘缓存默认在 08:50、13:40、15:40 检查补齐，盘中预热截止 14:20。历史缓存包含校验和、数据口径、参数签名和已收盘日期，每 100 只股票保存检查点，并保留上一份完整快照。采集超时后回收子进程；未提交故障有限重试，提交结果不明时只读对账。
+
+尾盘控制页新增 [8] 注册恢复任务、[9] 移除任务、[a] 执行恢复核验。任务在当前 Windows 用户登录后每分钟检查，恢复沿用已保存账号、地址、模拟/实盘模式与配置；10 分钟最多恢复 3 次。人工停止保存持久化意图，不会被任务重新拉起。未登录 Windows 时不执行该交互式任务。
+
+状态区分模拟选中、委托提交与成交确认，停止后保留最后状态。业务和依赖日志各 3 MiB，分别保留 3 个备份；00:10 后非交易时段独立维护数据库并保留最近 7 份备份。未知提交不会仅因时间到期而删除。
+
+操作命令、配置和长期验收边界见[常驻运行说明](../docs/site/miniqmt/autobuy.md#unattended-runtime)。完整回归报告见[无人值守优化报告](../docs/plans/autobuy_unattended_report_20261210.md)。
