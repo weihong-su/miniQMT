@@ -33,6 +33,10 @@ class WebClient:
             pass
         return None
 
+    def get_backend_status(self):
+        """只读检查接口与账号身份，交易前仍需完整持仓和委托预检。"""
+        return self._sector_get("/api/status")
+
     def get_sector_state(self):
         """返回目标账号、持仓和在途买单；任一接口异常返回 None。"""
         self.last_error = ""

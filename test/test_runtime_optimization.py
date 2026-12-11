@@ -218,20 +218,37 @@ class TestSyncSerialization(unittest.TestCase):
             return connection
         workers = [threading.Thread(target=pm._sync_memory_to_db),
                    threading.Thread(target=pm._retry_sync)]
+        original_connect = sqlite3.connect
+        connect = MagicMock(side_effect=open_connection)
+        unrelated_done = threading.Event()
+        def scoped_connect(*args, **kwargs):
+            # 全局 sqlite3 模块可能被其他案例的后台线程使用，只统计被测线程。
+            if threading.current_thread() in workers:
+                return connect(*args, **kwargs)
+            return original_connect(*args, **kwargs)
+        def unrelated_connection():
+            with closing(sqlite3.connect(':memory:')):
+                unrelated_done.set()
+        unrelated = threading.Thread(target=unrelated_connection)
         with patch.object(config, 'ENABLE_SIMULATION_MODE', False), \
                 patch.object(config, 'is_trade_time', return_value=True), \
-                patch('position_manager.sqlite3.connect', side_effect=open_connection) as connect, \
+                patch('position_manager.sqlite3.connect', side_effect=scoped_connect), \
                 patch('position_manager.pd.read_sql_query', return_value=pd.DataFrame(columns=['stock_code'])):
             try:
                 workers[0].start()
                 self.assertTrue(entered.wait(2))
                 workers[1].start()
+                unrelated.start()
+                self.assertTrue(unrelated_done.wait(2))
                 self.assertFalse(threading.Event().wait(0.1))
                 self.assertEqual(connect.call_count, 1)
             finally:
                 release.set()
                 for worker in workers:
                     worker.join(4)
+                if unrelated.ident is not None:
+                    unrelated.join(4)
+        self.assertFalse(unrelated.is_alive())
         self.assertTrue(all(not worker.is_alive() for worker in workers))
         self.assertEqual(connect.call_count, 2)
         status = pm.get_sync_status()

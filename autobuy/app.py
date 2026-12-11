@@ -14,9 +14,12 @@ from __future__ import annotations
 import argparse
 import configparser
 import json
+import logging
 import os
 import random
 import signal
+import sys
+import uuid
 import threading
 from datetime import date, datetime
 
@@ -431,6 +434,7 @@ def main() -> int:
     parser.add_argument("--strategy", choices=("candidate_pool", "sector_pullback"),
                         default=config.AUTOBUY_STRATEGY, help="候选池或尾盘板块共振策略")
     parser.add_argument("--prewarm", action="store_true", help="预热尾盘策略前复权历史缓存")
+    parser.add_argument("--console", action="store_true", help="独立窗口显示实时信息，退出后保留结果")
     parser.add_argument("--resume-profile", action="store_true", help="按已保存的账号与模式恢复常驻服务")
     args = parser.parse_args()
 
@@ -475,10 +479,15 @@ def main() -> int:
         print(f"加载自动买入配置失败: {exc}")
         return 1
     active_sector = sector_cfg
+    if args.console and os.name == "nt":
+        import ctypes
+        label = "缓存预热" if args.prewarm else "尾盘自动买入" if cfg.strategy == "sector_pullback" else "自动买入"
+        ctypes.windll.kernel32.SetConsoleTitleW("miniQMT " + label + (" · 模拟" if cfg.simulation_mode else " · 实盘"))
     try:
         with AutoBuyRuntime(cfg, active_sector, manual=args.once or args.prewarm,
                             recovering=args.resume_profile) as runtime:
             _log_startup_banner(cfg)
+            logger.info("独立服务运行中；按 Ctrl+C 或控制台停止入口安全退出。行情进度与心跳持续显示。")
             if not args.resume_profile and not args.once and not args.prewarm:
                 from .locking import write_json
                 write_json(runtime.data_dir / ".autobuy_restarts.json", {"attempts": []})
@@ -491,7 +500,16 @@ def main() -> int:
                 except (ValueError, OSError):
                     pass
             if args.prewarm:
-                runtime.run_data_job("prewarm", "manual")
+                slot = "manual:" + uuid.uuid4().hex
+                while not runtime.stop_event.is_set():
+                    runtime.run_data_job("prewarm", slot)
+                    row = runtime.store.get_job(runtime.key("prewarm", slot, runtime.clock()))
+                    if not row or row["status"] != "retry_wait":
+                        break
+                    delay = max(0, (datetime.fromisoformat(row["next_retry_at"]) - runtime.clock()).total_seconds())
+                    logger.warning("预热尚未完成，检查点已保留，%.0f 秒后自动续跑；Ctrl+C 可停止。", delay)
+                    if runtime.stop_event.wait(delay):
+                        break
                 return 0 if runtime.cache_ready() else 1
             app = AutoBuyApp(cfg, runtime=runtime)
             try:
@@ -515,4 +533,12 @@ def main() -> int:
     return 0
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    exit_code = main()
+    logging.shutdown()  # 结果窗口等待期间释放日志句柄，允许下一实例正常轮转。
+    if ("--console" in sys.argv and "--resume-profile" not in sys.argv
+            and sys.stdin is not None and sys.stdin.isatty()):
+        try:
+            input("\n运行已结束（退出码 %s），按回车关闭窗口……" % exit_code)
+        except (EOFError, KeyboardInterrupt):
+            pass
+    raise SystemExit(exit_code)

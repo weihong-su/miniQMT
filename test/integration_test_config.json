@@ -15,6 +15,7 @@
         "test.test_sector_formula_samples",
         "test.test_sector_autobuy",
         "test.test_autobuy_unattended",
+        "test.test_autobuy_console_20261211",
         "test.test_sector_launcher",
         "test.test_strategy_buy_price_type"
       ],

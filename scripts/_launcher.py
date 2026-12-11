@@ -1722,6 +1722,15 @@ def _autobuy_read_pid() -> int | None:
         return None
 
 
+def _autobuy_process_alive(pid, state):
+    if not pid:
+        return False
+    if state.get("pid") == pid and state.get("process_token"):
+        from autobuy.supervisor import owned_process
+        return owned_process(state)
+    return pid_alive(pid)
+
+
 def cmd_autobuy_start(args=None, simulate: bool = False, strategy=None, prewarm=False) -> int:
     """启动自动买入服务。simulate=True 时加 --simulate（不发真实买单）。
 
@@ -1729,8 +1738,20 @@ def cmd_autobuy_start(args=None, simulate: bool = False, strategy=None, prewarm=
     WEB_SERVER_PORT(.env/环境变量) + 账号索引决定，两者常不一致。
     因此这里探测真实在跑的端口并通过 MINIQMT_AUTOBUY_BASE_URL 传给子进程。
     """
+    from autobuy.locking import read_json
+    state = read_json(PROJECT_ROOT / "data" / ".autobuy_status.json")
     pid = _autobuy_read_pid()
-    if pid and pid_alive(pid):
+    if _autobuy_process_alive(pid, state) and state.get("phase") not in ("stopped", "failed"):
+        if prewarm:
+            from autobuy.supervisor import request_prewarm
+            try:
+                request = request_prewarm(PROJECT_ROOT)
+                print(f"  已提交在线预热请求 {request['id'][:8]}，由当前服务窗口串行执行。")
+                print("  不新增进程，不中断服务；在 [6] 查看结果。")
+                return 0
+            except (OSError, RuntimeError) as exc:
+                print(f"  在线预热未提交: {exc}")
+                return 1
         print(f"  ✓ 自动买入服务已在运行 (PID={pid})")
         print("    如需切换 实盘/模拟 模式，请先用 [k] 停止再重新启动")
         return 0
@@ -1756,24 +1777,25 @@ def cmd_autobuy_start(args=None, simulate: bool = False, strategy=None, prewarm=
     mode_label = "缓存预热（仅行情）" if prewarm else ("模拟运行" if simulate else "实盘")
     print(f"  启动模式: {mode_label} 策略={strategy}")
 
-    port, port_src = _detect_running_web_port()
+    port, port_src = (None, "只读行情任务") if prewarm else _detect_running_web_port()
     if port is not None:
         base_url = f"http://127.0.0.1:{port}"
         env["MINIQMT_AUTOBUY_BASE_URL"] = base_url
         print(f"  目标 web_server: {base_url}  <- {port_src}")
+    elif prewarm:
+        print("  仅采集行情，无需主程序 Web 接口或交易账号。")
     else:
         print(f"  [警告] {port_src}")
         print("         将回退使用 cfg 中的 [web] base_url；若主程序未运行，")
         print("         autobuy 查询持仓会失败并跳过本轮买入(fail-safe)。")
 
     (PROJECT_ROOT / "data").mkdir(exist_ok=True)
-    cmd = [sys.executable, "-m", "autobuy.app", "--strategy", strategy]
+    cmd = [sys.executable, "-u", "-B", "-m", "autobuy.app", "--strategy", strategy, "--console"]
     if simulate:
         cmd.append("--simulate")
     if prewarm:
         cmd.append("--prewarm")
-    creationflags = (getattr(subprocess, "CREATE_NO_WINDOW", 0) if strategy == "sector_pullback"
-                     else 0x00000010)  # 尾盘进程后台运行，日志可在控制台查看
+    creationflags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
     try:
         proc = subprocess.Popen(
             cmd,
@@ -1790,9 +1812,12 @@ def cmd_autobuy_start(args=None, simulate: bool = False, strategy=None, prewarm=
         _autobuy_pid_file().write_text(str(proc.pid), encoding="ascii")
     except OSError:
         pass
-    print(f"  ✓ 自动买入服务已启动 (PID={proc.pid}, {mode_label})")
+    print(f"  ✓ 已打开独立运行窗口 (PID={proc.pid}, {mode_label})")
+    print("    启动预检、采集进度、心跳和结果将在新窗口实时显示。")
     print(f"    日志: {AUTOBUY_LOG}")
-    if simulate:
+    if prewarm:
+        print("    预热超时会保留检查点并有限续跑；结束后窗口保留结果。")
+    elif simulate:
         print("    ✓ 模拟模式: 不会发送任何真实买入请求，其余逻辑照常执行")
         print("      决策明细可查 data/autobuy.db 的 decision_log 表")
     else:
@@ -1829,58 +1854,81 @@ def cmd_autobuy_task(args):
     from autobuy.supervisor import configure_task
     try:
         enabled = bool(getattr(args, "enable", False))
-        name = configure_task(PROJECT_ROOT, enabled)
-        print(f"  计划任务{'已启用' if enabled else '已移除'}: {name}")
+        result = configure_task(PROJECT_ROOT, enabled)
+        method = "当前用户登录启动项与恢复观察器" if result["backend"] == "startup" else "Windows 计划任务"
+        print(f"  无人值守恢复{'已配置' if enabled else '已停用'}: {method}")
+        if result.get("reason"):
+            print("  系统计划任务权限不足，已使用当前用户启动项，无需管理员权限。")
         if enabled:
             print("  当前 Windows 用户登录后每分钟检查；人工停止后不会自动重启。")
         return 0
     except (OSError, RuntimeError) as exc:
-        print(f"  计划任务操作未完成: {exc}")
+        print(f"  无人值守恢复配置未完成: {exc}")
         return 1
 
 
 def cmd_autobuy_status(_args) -> int:
+    from autobuy.locking import read_json
+    from autobuy.config import PHASE_LABELS, STATUS_LABELS, TASK_LABELS, DEPENDENCY_MESSAGES
     print("=" * 48)
     print("  自动买入服务 (miniqmt_autobuy) 状态")
     print("=" * 48)
+    st = read_json(AUTOBUY_STATUS)
     pid = _autobuy_read_pid()
-    if pid and pid_alive(pid):
-        print(f"  运行中 (PID={pid})")
+    alive = _autobuy_process_alive(pid, st)
+    terminal = st.get("phase") in ("stopped", "failed")
+    print(f"  运行中 (PID={pid})" if alive and not terminal else
+          "  服务已停止，结果窗口仍打开" if alive else "  未运行")
+    if not st:
+        print("  暂无运行记录；新窗口打开后请查看启动预检。")
+        return 0
+    def display(value, fallback="尚无记录"):
+        if value is None or value == "":
+            return fallback
+        text = str(value)
+        return text[:10] + " " + text[11:] if len(text) > 10 and text[10] == "T" and text[:4].isdigit() else text
+    print(f"  当前策略 : {display(st.get('strategy'))}")
+    if st.get("last_run"):
+        print(f"  最近选股 : {display(st['last_run'])} [{display(st.get('trigger'))}]")
+        print(f"  候选/通过 : {display(st.get('candidates'), '-')} / {display(st.get('passed'), '-')}")
     else:
-        print("  未运行")
-    if AUTOBUY_STATUS.exists():
-        try:
-            st = json.loads(AUTOBUY_STATUS.read_text(encoding="utf-8"))
-            print(f"  当前策略 : {st.get('strategy', 'candidate_pool')}")
-            print(f"  最近触发 : {st.get('last_run')} [{st.get('trigger')}]")
-            print(f"  候选/通过 : {st.get('candidates')} / {st.get('passed')}")
-            phases = {"starting": "启动中", "waiting": "等待任务", "checking": "交易预检",
-                      "prewarming": "数据预热", "scanning": "行情扫描", "candidate_scan": "候选池扫描",
-                      "calendar_refresh": "更新交易日历", "submitting": "提交委托",
-                      "retry_wait": "等待有限重试", "submission_unknown": "提交结果待核对",
-                      "recovery_blocked": "恢复达到上限", "stopped": "已停止", "failed": "异常"}
-            reasons = {"ready": "就绪", "completed": "本轮完成", "failed": "执行失败",
-                       "query_failed": "依赖查询失败", "backend_incompatible": "后端协议不兼容",
-                       "cache_not_ready": "行情缓存未就绪", "account_mismatch": "目标账号不一致",
-                       "automatic_buy_disabled": "自动买入开关关闭", "submission_unknown": "提交结果待核对",
-                       "stopped": "已停止", "recovery_blocked": "恢复达到上限"}
-            print(f"  阶段/结果 : {phases.get(st.get('phase'), st.get('phase'))} / {reasons.get(st.get('status'), st.get('status'))}")
-            print(f"  账号/模式 : {st.get('account')} / {'模拟选股' if st.get('simulation_mode') else '实盘'}")
-            print(f"  心跳/进度 : {st.get('heartbeat_at')} / {st.get('last_progress_at')}")
-            print(f"  下次任务 : {st.get('next_task', '计算中')}")
-            print(f"  模拟选中 : {st.get('simulated', [])}")
-            print(f"  委托提交 : {st.get('submitted', [])}")
-            print(f"  成交确认 : {st.get('confirmed', [])}")
-            print(f"  待核对数 : {st.get('unknown_count', 0)}")
-            print(f"  缓存日期 : {st.get('cache', {}).get('asof')} 就绪={st.get('cache', {}).get('ready', False)}")
-            print(f"  最近维护 : {st.get('last_maintenance')}")
-            if st.get("last_result", {}).get("error"):
-                print(f"  最近错误 : {st['last_result']['error']}")
-            print(f"  更新时间 : {st.get('updated_at')}")
-        except Exception as e:
-            print(f"  读取状态文件失败: {e}")
-    else:
-        print("  暂无运行记录 (状态文件不存在)")
+        print("  最近选股 : 尚未触发，等待配置时点")
+        print("  候选/通过 : 尚无选股结果")
+    phase = PHASE_LABELS.get(st.get("phase"), display(st.get("phase")))
+    result = STATUS_LABELS.get(st.get("status"), display(st.get("status")))
+    print(f"  阶段/结果 : {phase} / {result}")
+    task = TASK_LABELS.get(st.get("last_task_kind"), "尚无完成任务")
+    print(f"  最近任务 : {task}  {display(st.get('last_task_at'), '')}")
+    account = st.get("account") or ("单次任务，尚未交易预检" if st.get("manual") else "尚未绑定，请核对接口检查")
+    print(f"  账号/模式 : {account} / {'模拟选股' if st.get('simulation_mode') else '实盘'}")
+    print(f"  目标接口 : {display(st.get('base_url'), '按配置文件')}")
+    dependency = st.get("dependency", "unverified")
+    message = st.get("dependency_message") or DEPENDENCY_MESSAGES.get(dependency, dependency)
+    print(f"  接口检查 : {message}")
+    print(f"  心跳/进度 : {display(st.get('heartbeat_at'))} / {display(st.get('last_progress_at'))}")
+    progress = st.get("progress") or {}
+    if progress:
+        print(f"  采集进度 : {progress.get('completed', 0)}/{progress.get('total', 0)}")
+    print(f"  下次任务 : {display(st.get('next_task'), '计算中')}")
+    print(f"  模拟选中 : {st.get('simulated', [])}")
+    print(f"  委托提交 : {st.get('submitted', [])}")
+    print(f"  成交确认 : {st.get('confirmed', [])}")
+    print(f"  待核对数 : {st.get('unknown_count', 0)}")
+    cache = st.get("cache") or {}
+    print(f"  缓存日期 : {display(cache.get('asof'), '尚无完整日期')}  {'就绪' if cache.get('ready') else '未就绪'}")
+    print(f"  缓存说明 : {display(cache.get('reason'), '尚未检查；预热后复核')}")
+    request = st.get("manual_prewarm") or read_json(PROJECT_ROOT / "data" / ".autobuy_prewarm.json")
+    if request:
+        request_status = STATUS_LABELS.get(request.get("status"), request.get("status", "等待执行"))
+        print(f"  手动预热 : {request_status} {request.get('message', '')}")
+    print(f"  最近维护 : {display(st.get('last_maintenance'), '尚未执行')}")
+    recovery = read_json(PROJECT_ROOT / "data" / ".autobuy_recovery_config.json")
+    method = "用户登录启动项" if recovery.get("backend") == "startup" else "Windows 计划任务"
+    print("  自动恢复 : " + (method if recovery.get("enabled") else "未启用"))
+    error = (st.get("last_result") or {}).get("error") or st.get("last_error")
+    if error:
+        print(f"  最近任务错误 : {error}")
+    print(f"  更新时间 : {display(st.get('updated_at'))}")
     return 0
 
 

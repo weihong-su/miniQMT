@@ -71,6 +71,30 @@ def get_autobuy_logger(name: str = "autobuy") -> logging.Logger:
             target.propagate = True
         return target
 
+PHASE_LABELS = {"starting": "启动中", "waiting": "等待任务", "checking": "交易预检",
+                "prewarming": "数据预热", "scanning": "行情扫描", "candidate_scan": "候选池扫描",
+                "calendar_refresh": "更新交易日历", "maintenance": "数据库维护",
+                "submitting": "提交委托", "retry_wait": "等待有限重试",
+                "submission_unknown": "提交结果待核对", "stopped": "已停止",
+                "failed": "异常", "recovery_blocked": "恢复达到上限"}
+STATUS_LABELS = {"pending": "等待执行", "running": "执行中", "ready": "等待计划", "completed": "任务完成", "failed": "执行失败",
+                 "query_failed": "依赖查询失败", "backend_incompatible": "后端协议不兼容",
+                 "cache_not_ready": "行情缓存未就绪", "account_mismatch": "目标账号不一致",
+                 "automatic_buy_disabled": "自动买入开关关闭", "cancelled": "已取消",
+                 "submission_unknown": "提交结果待核对", "stopped": "已停止",
+                 "recovery_blocked": "恢复达到上限", "market_gate_blocked": "大盘门禁未通过",
+                 "signal_expired": "信号已过期", "skipped_off_hours": "非交易时段"}
+TASK_LABELS = {"buy": "选股与买入", "prewarm": "行情预热", "calendar": "交易日历刷新",
+               "maintenance": "数据库维护"}
+DEPENDENCY_MESSAGES = {
+    "ready": "接口与账号检查通过，交易前仍复核持仓和委托",
+    "unverified": "尚未检查目标接口",
+    "query_failed": "目标 Web 服务不可用或认证失败，稍后自动复查",
+    "backend_incompatible": "目标 Flask 未加载新版自动买入协议，请重启对应账号主程序",
+    "account_mismatch": "目标接口账号与已绑定账号不一致，已阻断交易",
+    "account_stale": "账户数据尚未就绪，等待主程序刷新",
+    "manual": "单次任务，行情预热无需交易接口；交易操作仍需预检"}
+
 # ---------------------------------------------------------------------------
 # 配置数据类
 # ---------------------------------------------------------------------------

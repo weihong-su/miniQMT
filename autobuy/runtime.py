@@ -16,6 +16,7 @@ import time
 import config
 import trade_calendar
 from .locking import FileLock, process_token, read_json, write_json
+from .config import PHASE_LABELS, STATUS_LABELS, TASK_LABELS, DEPENDENCY_MESSAGES
 
 logger = logging.getLogger("autobuy.runtime")
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,6 +55,7 @@ class AutoBuyRuntime:
         self.status_path = self.data_dir / ".autobuy_status.json"
         self.control_path = self.data_dir / ".autobuy_control.json"
         self.profile_path = self.data_dir / ".autobuy_profile.json"
+        self.prewarm_path = self.data_dir / ".autobuy_prewarm.json"
         self.cfg, self.sector_cfg = cfg, sector_cfg
         self.clock = clock or datetime.now
         self.manual = manual
@@ -82,12 +84,13 @@ class AutoBuyRuntime:
         if expected:
             self.account = expected
         self.state = {"pid": os.getpid(), "process_token": process_token(os.getpid()),
+                      "control_protocol": 1, "manual": self.manual, "base_url": cfg.base_url,
                       "strategy": cfg.strategy,
                       "simulation_mode": cfg.simulation_mode, "account": self.account,
                       "phase": "starting", "status": "starting", "last_run": None,
                       "bought": [], "submitted": [], "simulated": [], "confirmed": [],
                       "heartbeat_at": None, "last_progress_at": None,
-                      "cache": {}, "dependency": "unverified"}
+                      "cache": {}, "dependency": "manual" if self.manual else "unverified"}
         self.instance_lock = FileLock(self.data_dir / ".autobuy.lock")
         self._entered = False
 
@@ -115,6 +118,10 @@ class AutoBuyRuntime:
             self._heartbeat = threading.Thread(target=self._heartbeat_loop,
                                                name="autobuy-heartbeat", daemon=True)
             self._heartbeat.start()
+            self.cache_ready()
+            if not self.manual:
+                self.refresh_health()
+            self.publish(next_task=self.next_task(self.clock()))
             return self
         except BaseException:
             self.instance_lock.release()
@@ -133,6 +140,42 @@ class AutoBuyRuntime:
         profile["config_version"] = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()[:12]
         write_json(self.profile_path, profile)
 
+    def refresh_health(self):
+        """盘前也展示接口、账号与缓存状态，不放宽实际交易前的校验。"""
+        backend = self.client.get_backend_status()
+        dependency = "query_failed"
+        if isinstance(backend, dict):
+            capabilities = backend.get("capabilities") or {}
+            account = backend.get("account") or {}
+            if (not isinstance(capabilities, dict)
+                    or capabilities.get("autobuy_protocol") != config.AUTOBUY_PROTOCOL_VERSION):
+                dependency = "backend_incompatible"
+            elif not isinstance(account, dict) or not account.get("id") or account["id"] == "--":
+                dependency = "query_failed"
+            elif self.account and str(account["id"]) != self.account:
+                dependency = "account_mismatch"
+            else:
+                if not self.account:
+                    with self._lock:
+                        self.account = str(account["id"])
+                    self.save_profile()
+                dependency = "ready" if account.get("dataStatus", "fresh") == "fresh" else "account_stale"
+        self.cache_ready()
+        self.publish(dependency=dependency, dependency_message=DEPENDENCY_MESSAGES[dependency])
+
+    def log_progress(self, progress):
+        labels = {"universe": "股票列表", "stocks": "个股日线", "sectors": "板块日线",
+                  "benchmarks": "指数行情", "candidate_scan": "候选池检查"}
+        phase = labels.get(progress.get("phase"), progress.get("phase", "行情"))
+        logger.info("行情预热/扫描进度: %s %s/%s", phase,
+                    progress.get("completed", 0), progress.get("total", 0))
+
+    def stop_requested(self):
+        control = read_json(self.control_path)
+        return ((not self.manual and control.get("desired_running") is False)
+                or (control.get("stop_pid") == self.state["pid"]
+                    and control.get("stop_token") == self.state["process_token"]))
+
     def ensure_disk(self):
         self.data_dir.mkdir(parents=True, exist_ok=True)
         if shutil.disk_usage(str(self.data_dir)).free < config.AUTOBUY_DISK_MIN_FREE_BYTES:
@@ -140,6 +183,8 @@ class AutoBuyRuntime:
 
     def publish(self, **values):
         with self._lock:
+            changed = any(key in values and values[key] != self.state.get(key)
+                          for key in ("phase", "status", "dependency"))
             if "phase" in values and values["phase"] != self.state.get("phase"):
                 self.state["last_progress_at"] = self.clock().isoformat()
             self.state.update(values)
@@ -147,6 +192,12 @@ class AutoBuyRuntime:
             self.state["heartbeat_at"] = self.clock().isoformat()
             self.state["account"] = self.account
             write_json(self.status_path, self.state)
+            if changed:
+                logger.info("运行阶段: %s；任务结果: %s；接口: %s；下次: %s",
+                    PHASE_LABELS.get(self.state["phase"], self.state["phase"]),
+                    STATUS_LABELS.get(self.state["status"], self.state["status"]),
+                    DEPENDENCY_MESSAGES.get(self.state["dependency"], self.state["dependency"]),
+                    self.state.get("next_task", "计算中"))
             if time.monotonic() - self._last_summary >= config.AUTOBUY_SUMMARY_SECONDS:
                 self._last_summary = time.monotonic()
                 logger.info("服务摘要: 阶段=%s 策略=%s 模拟=%s 下次任务=%s",
@@ -155,9 +206,10 @@ class AutoBuyRuntime:
 
     def _heartbeat_loop(self):
         last_heartbeat = 0.0
+        last_progress = None
         while not self._heartbeat_stop.wait(min(config.AUTOBUY_POLL_SECONDS, config.AUTOBUY_HEARTBEAT_SECONDS)):
             try:
-                if not self.manual and read_json(self.control_path).get("desired_running") is False:
+                if self.stop_requested():
                     self.request_stop()
                 progress_path = self._worker_progress
                 if progress_path:
@@ -166,8 +218,16 @@ class AutoBuyRuntime:
                         with self._lock:
                             self.state["progress"] = progress
                             self.state["last_progress_at"] = progress.get("updated_at")
+                        stamp = (progress.get("phase"), progress.get("completed"), progress.get("total"))
+                        if stamp != last_progress:
+                            self.log_progress(progress)
+                            last_progress = stamp
                 if time.monotonic() - last_heartbeat >= config.AUTOBUY_HEARTBEAT_SECONDS:
                     self.publish()
+                    logger.info("服务心跳: %s；下次任务=%s；账号=%s",
+                                PHASE_LABELS.get(self.state["phase"], self.state["phase"]),
+                                self.state.get("next_task", "计算中"),
+                                self.account or ("无需交易账号" if self.manual else "等待接口预检"))
                     last_heartbeat = time.monotonic()
             except OSError as exc:
                 logger.error("心跳写入失败，停止新增交易: %s", exc)
@@ -238,7 +298,12 @@ class AutoBuyRuntime:
                     detail = read_json(directory / "error.json").get("error", "行情子进程异常退出")
                     raise RuntimeError(detail)
             with (directory / "result.pkl").open("rb") as stream:
-                return pickle.load(stream)
+                result = pickle.load(stream)
+            progress = read_json(directory / "progress.json")
+            if isinstance(progress, dict) and progress:
+                self.publish(progress=progress, last_progress_at=progress.get("updated_at"))
+                self.log_progress(progress)
+            return result
         finally:
             with self._lock:
                 process, self._process = self._process, None
@@ -260,20 +325,28 @@ class AutoBuyRuntime:
             return True
         path = Path(self.sector_cfg.scan.history_cache_path)
         meta = read_json(str(path) + ".meta.json")
+        meta = meta if isinstance(meta, dict) else {}
         expected = completed_day(now or self.clock())
-        if (meta.get("schema_version") != config.AUTOBUY_CACHE_SCHEMA_VERSION
-                or meta.get("asof") != expected or not meta.get("ready")
-                or meta.get("volume_unit") != "shares"
-                or meta.get("data_signature") != self.data_signature()):
-            return False
-        try:
-            if hashlib.sha256(path.read_bytes()).hexdigest() != meta.get("sha256"):
-                return False
-        except OSError:
-            return False
+        valid = False
+        if not path.exists() or not meta:
+            reason = "尚无完整缓存，等待预热；已有检查点可继续"
+        elif (meta.get("schema_version") != config.AUTOBUY_CACHE_SCHEMA_VERSION
+              or meta.get("volume_unit") != "shares"
+              or meta.get("data_signature") != self.data_signature()):
+            reason = "缓存版本或参数口径不一致，需要重新预热"
+        elif not meta.get("ready"):
+            reason = "检查点尚未补齐"
+        elif meta.get("asof") != expected:
+            reason = "缓存日期已过期，等待补齐"
+        else:
+            try:
+                valid = hashlib.sha256(path.read_bytes()).hexdigest() == meta.get("sha256")
+                reason = "校验通过" if valid else "缓存校验失败，等待重新预热"
+            except OSError:
+                reason = "缓存文件暂不可读"
         with self._lock:
-            self.state["cache"] = meta
-        return True
+            self.state["cache"] = dict(meta, ready=valid, reason=reason, expected_asof=expected)
+        return valid
 
     def data_signature(self):
         return cache_signature(self.sector_cfg)
@@ -294,6 +367,7 @@ class AutoBuyRuntime:
             state = "retry_wait"
         self.store.finish_job(key, state, now.isoformat(), result, next_retry)
         self.publish(status=result.get("status", state), last_result=result,
+                     last_task_kind=row["kind"] if row else None, last_task_at=now.isoformat(),
                      phase=state if state in ("retry_wait", "submission_unknown") else "waiting",
                      next_retry_at=next_retry, deadline_at=None, next_task=self.next_task(now))
 
@@ -325,8 +399,9 @@ class AutoBuyRuntime:
             if self.account and state["account"] != self.account:
                 self.finish_buy({"status": "account_mismatch"})
                 return None
-            self.account = state["account"]
-            self.latest_state = state
+            with self._lock:
+                self.account = state["account"]
+                self.latest_state = state
             if not self.manual:
                 self.save_profile()
             self.reconcile()
@@ -363,8 +438,7 @@ class AutoBuyRuntime:
         return remaining - config.AUTOBUY_SUBMIT_RESERVE_SECONDS if reserve else remaining
 
     def before_submit(self, code, rid):
-        if (self.stop_event.is_set() or (not self.manual
-                and read_json(self.control_path).get("desired_running") is False)):
+        if self.stop_event.is_set() or self.stop_requested():
             self.request_stop()
             raise JobCancelled("停止期间不再提交")
         self.ensure_disk()
@@ -486,6 +560,34 @@ class AutoBuyRuntime:
             logger.warning("%s 任务失败，已保留已有数据: %s", kind, exc)
         return True
 
+    def process_prewarm_request(self, now):
+        request = read_json(self.prewarm_path)
+        if (not self.sector_cfg or not isinstance(request, dict) or not request.get("id")
+                or request.get("status") not in ("pending", "running", "retry_wait")):
+            return False
+        # 预热不占用尾盘决策窗口；盘中截止之后延至收盘再执行。
+        if config.is_market_hours() and now.strftime("%H:%M") >= config.AUTOBUY_PREWARM_CUTOFF:
+            self.publish(manual_prewarm=dict(request, message="等待交易窗口结束后预热"))
+            return False
+        slot = "manual:" + str(request["id"])
+        key = self.key("prewarm", slot, now)
+        with FileLock(self.data_dir / ".autobuy_prewarm.lock"):
+            latest = read_json(self.prewarm_path)
+            if latest.get("id") != request["id"]:
+                return False
+            write_json(self.prewarm_path, dict(request, status="running"))
+        executed = self.run_data_job("prewarm", slot, now)
+        row = self.store.get_job(key)
+        if row:
+            result = json.loads(row["result"])
+            request.update(status=row["status"], next_retry_at=row["next_retry_at"],
+                           error=result.get("error"), updated_at=self.clock().isoformat())
+            with FileLock(self.data_dir / ".autobuy_prewarm.lock"):
+                if read_json(self.prewarm_path).get("id") == request["id"]:
+                    write_json(self.prewarm_path, request)
+            self.publish(manual_prewarm=request)
+        return executed
+
     def next_trigger(self, now):
         if not config.is_market_hours() or not trade_calendar.is_trading_day(now):
             return None
@@ -560,7 +662,7 @@ class AutoBuyRuntime:
 
     def poll(self, buy_callback):
         now = self.clock()
-        if not self.manual and read_json(self.control_path).get("desired_running") is False:
+        if self.stop_requested():
             self.request_stop()
             return
         trigger = self.next_trigger(now)
@@ -571,15 +673,13 @@ class AutoBuyRuntime:
             return
         if time.monotonic() - self._last_reconcile >= config.AUTOBUY_HEARTBEAT_SECONDS:
             self._last_reconcile = time.monotonic()
-            if not self.account:
-                state = self.client.get_sector_state()
-                if state:
-                    self.account = state["account"]
-                    self.save_profile()
+            self.refresh_health()
             self.reconcile()
         # 交易窗口只运行交易核验，不追赶日历、预热或维护。
         from .sector.config import find_slot
         if self.sector_cfg and find_slot(now, self.sector_cfg):
+            return
+        if self.process_prewarm_request(now):
             return
         confident = trade_calendar.is_trading_day_confident(now)[1]
         calendar_slot = (now.strftime("%Y-%m-%d") if not confident else

@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import threading
+import uuid
 import xml.etree.ElementTree as ET
 
 import config
@@ -33,19 +35,22 @@ def terminate_owned(state):
 def stop(root, timeout=None):
     root = Path(root)
     directory = root / "data"
-    write_json(directory / ".autobuy_control.json", {"desired_running": False})
     state = read_json(directory / ".autobuy_status.json")
+    write_json(directory / ".autobuy_control.json", {"desired_running": False,
+               "stop_pid": state.get("pid"), "stop_token": state.get("process_token")})
     timeout = config.AUTOBUY_STOP_TIMEOUT_SECONDS if timeout is None else timeout
     deadline = time.monotonic() + timeout
-    while owned_process(state) and time.monotonic() < deadline:
+    while (state.get("phase") not in ("stopped", "failed") and owned_process(state)
+           and time.monotonic() < deadline):
         time.sleep(min(config.AUTOBUY_WORKER_POLL_SECONDS, max(0, deadline - time.monotonic())))
-    if owned_process(state):
+    if state.get("phase") not in ("stopped", "failed") and owned_process(state):
         terminate_owned(state)
     # 独占锁释放才算停完，避免误报并与启动/预热互斥。
     with FileLock(directory / ".autobuy.lock", config.AUTOBUY_WORKER_GRACE_SECONDS):
         latest = read_json(directory / ".autobuy_status.json")
         if latest.get("process_token") == state.get("process_token"):
-            latest.update(phase="stopped", status="stopped", updated_at=datetime.now().isoformat())
+            latest.update(phase="stopped", status="stopped", updated_at=datetime.now().isoformat(),
+                          worker_pid=None, worker_token=None, deadline_at=None)
             write_json(directory / ".autobuy_status.json", latest)
         (directory / ".autobuy.pid").unlink(missing_ok=True)
     return "已停止，最后状态和防重记录已保留"
@@ -55,13 +60,15 @@ def recover(root, now=None):
     root, now = Path(root), now or datetime.now()
     directory = root / "data"
     with FileLock(directory / ".autobuy_recovery.lock"):
+        if read_json(directory / ".autobuy_recovery_config.json").get("enabled") is False:
+            return "无人值守恢复已停用"
         if not read_json(directory / ".autobuy_control.json").get("desired_running"):
             return "人工停止状态，不自动拉起"
         profile = read_json(directory / ".autobuy_profile.json")
         if not profile.get("config") or not profile.get("account"):
             return "缺少已绑定账号的运行配置，请先手动启动并完成预检"
         state = read_json(directory / ".autobuy_status.json")
-        if owned_process(state):
+        if owned_process(state) and state.get("phase") not in ("stopped", "failed"):
             try:
                 heartbeat_age = (now - datetime.fromisoformat(state["heartbeat_at"])).total_seconds()
                 deadline = state.get("deadline_at")
@@ -91,9 +98,10 @@ def recover(root, now=None):
             return "人工停止状态，不自动拉起"
         env = os.environ.copy()
         env.pop("QMT_ACCOUNT_ID", None)
-        subprocess.Popen([sys.executable, "-B", "-m", "autobuy.app", "--resume-profile"],
-            cwd=str(root), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        env.update(PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8:replace")
+        subprocess.Popen([console_python(), "-u", "-B", "-m", "autobuy.app",
+                          "--resume-profile", "--console"], cwd=str(root), env=env,
+            creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
         return "已按保存的账号、模式和配置发起恢复"
 
 
@@ -104,12 +112,22 @@ def configure_task(root, enabled):
     root = Path(root).resolve()
     suffix = hashlib.sha256(str(root).lower().encode()).hexdigest()[:12]
     name = config.AUTOBUY_RECOVERY_TASK_PREFIX + suffix
+    marker = root / "data" / ".autobuy_recovery_config.json"
+    previous_setting = read_json(marker)
     if not enabled:
+        previous = read_json(marker)
+        write_json(marker, dict(previous, enabled=False))
+        if previous.get("backend") == "startup":
+            shortcut = startup_directory() / (name + ".lnk")
+            shortcut.resolve().relative_to(startup_directory().resolve())
+            shortcut.unlink(missing_ok=True)
+            return {"name": name, "backend": "startup", "enabled": False}
         result = subprocess.run(["schtasks", "/Delete", "/TN", name, "/F"],
                                 capture_output=True, text=True)
         if result.returncode:
             raise RuntimeError(result.stderr.strip() or result.stdout.strip())
-        return name
+        return {"name": name, "backend": "scheduler", "enabled": False}
+    identity = current_user_identity()
     namespace = "http://schemas.microsoft.com/windows/2004/02/mit/task"
     ET.register_namespace("", namespace)
     def child(parent, tag, text=None, **attributes):
@@ -119,7 +137,9 @@ def configure_task(root, enabled):
         return node
     task = ET.Element("{%s}Task" % namespace, {"version": "1.2"})
     triggers = child(task, "Triggers")
-    child(child(triggers, "LogonTrigger"), "Enabled", "true")
+    logon = child(triggers, "LogonTrigger")
+    child(logon, "Enabled", "true")
+    child(logon, "UserId", identity)
     trigger = child(triggers, "TimeTrigger")
     repeat = child(trigger, "Repetition")
     child(repeat, "Interval", "PT1M")
@@ -128,8 +148,7 @@ def configure_task(root, enabled):
     child(trigger, "Enabled", "true")
     principals = child(task, "Principals")
     principal = child(principals, "Principal", id="Author")
-    import getpass
-    child(principal, "UserId", getpass.getuser())
+    child(principal, "UserId", identity)
     child(principal, "LogonType", "InteractiveToken")
     child(principal, "RunLevel", "LeastPrivilege")
     settings = child(task, "Settings")
@@ -149,5 +168,143 @@ def configure_task(root, enabled):
         result = subprocess.run(["schtasks", "/Create", "/TN", name, "/XML", str(path), "/F"],
                                 capture_output=True, text=True)
     if result.returncode:
-        raise RuntimeError(result.stderr.strip() or result.stdout.strip())
-    return name
+        message = result.stderr.strip() or result.stdout.strip()
+        if "access is denied" in message.lower() or "拒绝访问" in message:
+            return _install_startup_watchdog(root, name, message)
+        raise RuntimeError(message)
+    result = {"name": name, "backend": "scheduler", "enabled": True}
+    write_json(marker, result)
+    if previous_setting.get("backend") == "startup":
+        shortcut = startup_directory() / (name + ".lnk")
+        shortcut.resolve().relative_to(startup_directory().resolve())
+        shortcut.unlink(missing_ok=True)
+    return result
+
+
+def console_python():
+    """恢复检查可能由 pythonw 启动，业务窗口始终使用控制台解释器。"""
+    executable = Path(sys.executable)
+    return str(executable.with_name("python.exe")) if executable.name.lower() == "pythonw.exe" else str(executable)
+
+
+def current_user_identity():
+    """取得当前访问令牌的域账号，避免裸用户名歧义。"""
+    import ctypes
+    from ctypes import wintypes
+    security = ctypes.WinDLL("secur32", use_last_error=True)
+    function = security.GetUserNameExW
+    function.argtypes = (wintypes.ULONG, wintypes.LPWSTR, ctypes.POINTER(wintypes.ULONG))
+    size = wintypes.ULONG()
+    function(2, None, ctypes.byref(size))
+    if not size.value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    buffer = ctypes.create_unicode_buffer(size.value)
+    if not function(2, buffer, ctypes.byref(size)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return buffer.value
+
+
+def startup_directory():
+    return Path(os.environ["APPDATA"]) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+
+
+def _install_startup_watchdog(root, name, reason):
+    """任务计划权限不足时，仅安装当前用户的登录启动项，不提升权限。"""
+    directory = startup_directory()
+    directory.mkdir(parents=True, exist_ok=True)
+    shortcut = directory / (name + ".lnk")
+    executable = Path(console_python())
+    hidden = executable.with_name("pythonw.exe")
+    target = str(hidden if hidden.is_file() else executable)
+    arguments = subprocess.list2cmdline(["-B", "-m", "autobuy.supervisor", "--watch", str(root)])
+    def literal(value):
+        return "'" + str(value).replace("'", "''") + "'"
+    script = (
+        "$link=(New-Object -ComObject WScript.Shell).CreateShortcut(" + literal(shortcut) + ");"
+        "$link.TargetPath=" + literal(target) + ";$link.Arguments=" + literal(arguments) + ";"
+        "$link.WorkingDirectory=" + literal(root) + ";$link.WindowStyle=7;$link.Save()")
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                            capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError("计划任务权限不足，当前用户启动项也未安装成功: " +
+                           (result.stderr.strip() or result.stdout.strip()))
+    marker = root / "data" / ".autobuy_recovery_config.json"
+    previous = read_json(marker)
+    setting = {"name": name, "backend": "startup", "enabled": True, "reason": reason}
+    write_json(marker, setting)
+    watcher = read_json(root / "data" / ".autobuy_watchdog.json")
+    if not owned_process(watcher):
+        env = os.environ.copy()
+        try:
+            subprocess.Popen([console_python(), "-B", "-m", "autobuy.supervisor", "--watch", str(root)],
+                cwd=str(root), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except OSError:
+            write_json(marker, dict(previous, enabled=False))
+            shortcut.unlink(missing_ok=True)
+            raise
+    return setting
+
+
+def watch(root):
+    """当前用户登录后串行核验，停用恢复后自动退出。"""
+    import logging
+    from logging.handlers import RotatingFileHandler
+    root = Path(root)
+    marker = root / "data" / ".autobuy_recovery_config.json"
+    try:
+        with FileLock(root / "data" / ".autobuy_watchdog.lock"):
+            path = root / "logs" / "miniqmt_autobuy_recovery.log"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            logger = logging.getLogger("miniqmt_autobuy_recovery")
+            handler = RotatingFileHandler(str(path), maxBytes=config.AUTOBUY_LOG_MAX_BYTES,
+                                          backupCount=config.AUTOBUY_LOG_BACKUP_COUNT, encoding="utf-8")
+            handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+            logger.addHandler(handler)
+            logger.setLevel(logging.INFO)
+            logger.propagate = False
+            write_json(root / "data" / ".autobuy_watchdog.json",
+                       {"pid": os.getpid(), "process_token": process_token(os.getpid())})
+            previous = None
+            try:
+                while (read_json(marker).get("enabled")
+                       and read_json(marker).get("backend") == "startup"):
+                    try:
+                        message = recover(root)
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                        message = "恢复检查暂未完成: " + str(exc)
+                    if message != previous:
+                        logger.info(message)
+                        previous = message
+                    threading.Event().wait(config.AUTOBUY_RECOVERY_CHECK_SECONDS)
+            finally:
+                logger.removeHandler(handler)
+                handler.close()
+        return 0
+    except BlockingIOError:
+        return 0
+
+
+def request_prewarm(root):
+    """只提交行情请求，当前服务在安全时段串行处理。"""
+    root = Path(root)
+    state = read_json(root / "data" / ".autobuy_status.json")
+    if (not owned_process(state) or state.get("strategy") != "sector_pullback"
+            or state.get("manual") or state.get("control_protocol") != 1
+            or state.get("phase") in ("stopped", "failed")
+            or read_json(root / "data" / ".autobuy_control.json").get("desired_running") is False):
+        raise RuntimeError("当前服务不支持在线尾盘预热，请停止并重新启动尾盘服务")
+    path = root / "data" / ".autobuy_prewarm.json"
+    with FileLock(root / "data" / ".autobuy_prewarm.lock"):
+        request = read_json(path)
+        if request.get("status") not in ("pending", "running", "retry_wait"):
+            request = {"id": uuid.uuid4().hex, "status": "pending",
+                       "created_at": datetime.now().isoformat()}
+            write_json(path, request)
+    return request
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3 or sys.argv[1] != "--watch":
+        raise SystemExit("用法: python -m autobuy.supervisor --watch 项目目录")
+    raise SystemExit(watch(sys.argv[2]))
