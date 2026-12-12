@@ -1,8 +1,7 @@
 ---
 name: miniqmt-trade-channel
 description: 在 xttrader 直连、XtQuantManager、大QMT 文件 IPC、大QMT RPC 四种交易通道间安全切换，并部署大QMT 端 IPC 执行脚本与心跳核对。
-version: 1.0.0
-metadata: {"openclaw":{"emoji":"🔀","requires":{"anyBins":["python","python3","py"]}},"hermes":{"tags":["miniqmt","xttrader","ipc","rpc","redis","bigqmt"],"category":"finance","related_skills":["miniqmt-broker-qmt","miniqmt-web-gateway","miniqmt-run-control"]}}
+metadata: {"version":"1.0.0","openclaw":{"emoji":"🔀","requires":{"anyBins":["python","python3","py"]}},"hermes":{"tags":["miniqmt","xttrader","ipc","rpc","redis","bigqmt"],"category":"finance","related_skills":["miniqmt-broker-qmt","miniqmt-web-gateway","miniqmt-run-control"]}}
 ---
 
 # 交易通道切换与大QMT IPC/RPC 部署
@@ -18,7 +17,7 @@ metadata: {"openclaw":{"emoji":"🔀","requires":{"anyBins":["python","python3",
 | 通道 | `mqt channel set` 目标 | 开关 | 适用 |
 |---|---|---|---|
 | xttrader 直连（默认） | `direct` | 三个开关全关 | 券商开通了 miniQMT 交易权限 |
-| XtQuantManager 中间层 | `xqm` | `ENABLE_XTQUANT_MANAGER`（当前为 config.py 源码常量） | 多账号统一接入、机器分离 |
+| XtQuantManager 中间层 | `xqm` | `ENABLE_XTQUANT_MANAGER`（.env） | 多账号统一接入、机器分离 |
 | 大QMT 文件 IPC | `ipc` | `ENABLE_QMT_IPC_FALLBACK`（.env） | xttrader 受限；中低频（下单 1–2 秒） |
 | 大QMT RPC | `rpc` | `ENABLE_QMT_RPC_FALLBACK`（.env），下单另需 `QMT_RPC_ALLOW_ORDER` | xttrader 受限；毫秒级、可跨机，需 Redis/Memurai |
 
@@ -75,7 +74,7 @@ python skills/miniqmt-toolkit/scripts/mqt.py channel set ipc --apply # 用户同
 ## 恢复默认
 
 ```powershell
-python skills/miniqmt-toolkit/scripts/mqt.py channel set direct --apply      # 若 xqm 为源码常量，还需 --allow-source-edit
+python skills/miniqmt-toolkit/scripts/mqt.py channel set direct --apply
 ```
 
 ## 门禁

@@ -16,7 +16,7 @@
 | 1 环境 | [`miniqmt-env-setup`](miniqmt-env-setup/SKILL.md) | git / uv / Python 3.9 虚拟环境 / 依赖 / 克隆仓库 / launcher.ini |
 | 2 券商 | [`miniqmt-broker-qmt`](miniqmt-broker-qmt/SKILL.md) | 券商 QMT 客户端、极简模式登录、xtquant/xtdata/xttrader 验证、account_config.json |
 | 3 运行 | [`miniqmt-run-control`](miniqmt-run-control/SKILL.md) | miniqmt.bat 菜单与等价 CLI、模拟→实盘、启停、日志、总开关 |
-| 4 界面 | [`miniqmt-web-gateway`](miniqmt-web-gateway/SKILL.md) | web1.0 / web2.0、构建、Token、xtquant_manager 网关与中间层切换 |
+| 4 界面 | [`miniqmt-web-gateway`](miniqmt-web-gateway/SKILL.md) | web1.0 操作台、web2.0 只读监控、生产构建与 PWA 验收、Token 和网关切换 |
 | 5 通道 | [`miniqmt-trade-channel`](miniqmt-trade-channel/SKILL.md) | xttrader 直连 / XtQuantManager / 大QMT 文件 IPC / 大QMT RPC 切换与部署 |
 | 6 值守 | [`miniqmt-unattended-ops`](miniqmt-unattended-ops/SKILL.md) | 计划任务、守护进程、日终重启、健康巡检、数据维护、日志排障 |
 | 7 变更 | [`miniqmt-change-upgrade`](miniqmt-change-upgrade/SKILL.md) | 安全升级、配置变更、回滚、回归测试、常见故障 |
@@ -76,12 +76,14 @@ hermes skills install weihong-su/miniQMT/skills/miniqmt-onboarding
 | 机制 | 说明 |
 |---|---|
 | 运行时发现 | `mqt probe` 用 AST 解析 `scripts/_launcher.py`（子命令/参数/菜单按键/依赖清单/Python 版本范围）、`config.py`（每个开关是读环境变量还是源码常量）、`.env.example`、`launcher.ini`、`miniqmt.bat`（Python 查找顺序） |
-| 行为跟随源码 | 例如 `mqt channel set xqm` 会先判断 `ENABLE_XTQUANT_MANAGER` 是否已改为读环境变量：是就写 `.env`，否则才提示改 `config.py` |
+| 行为跟随源码 | `mqt channel set xqm` 预览 `ENABLE_XTQUANT_MANAGER` 的配置来源，当前版本用 `--apply` 更新 `.env` |
 | 漂移自检 | `mqt selfcheck` 扫描所有 SKILL.md，核对其中引用的 `_launcher.py` 子命令、菜单按键（形如“菜单 + 方括号键”）、开关名、文件路径是否仍存在 |
 | 升级差异 | `mqt upgrade --apply` 前后各做一次 probe，打印“新增/移除的子命令、菜单项、开关、控制方式变化” |
 | 版本同仓 | 技能包在仓库 `skills/` 下，与代码同一个提交，同步演进；维护者修改启动器时顺手跑一次 `mqt selfcheck` |
 
 ## 验证
+
+技能版本保存在各 `SKILL.md` 的 `metadata.version`，与 `openclaw`、`hermes` 配置一起保留为单行 JSON。应用发布版本取自仓库根目录 `release_version.json`。
 
 ```bash
 python skills/miniqmt-toolkit/scripts/mqt.py selfcheck          # 技能文档与当前代码是否一致

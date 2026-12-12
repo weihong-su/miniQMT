@@ -1,8 +1,7 @@
 ---
 name: miniqmt-unattended-ops
 description: 把 miniQMT 变成无人值守系统：开机自登录、QMT 常驻、计划任务守护拉起、日终重启、健康巡检、数据维护与日志排障。
-version: 1.0.0
-metadata: {"openclaw":{"emoji":"🛡️","requires":{"anyBins":["python","python3","py"]}},"hermes":{"tags":["miniqmt","unattended","watchdog","schtasks","ops","monitoring"],"category":"finance","related_skills":["miniqmt-run-control","miniqmt-change-upgrade"]}}
+metadata: {"version":"1.0.0","openclaw":{"emoji":"🛡️","requires":{"anyBins":["python","python3","py"]}},"hermes":{"tags":["miniqmt","unattended","watchdog","schtasks","ops","monitoring"],"category":"finance","related_skills":["miniqmt-run-control","miniqmt-change-upgrade"]}}
 ---
 
 # 无人值守运维

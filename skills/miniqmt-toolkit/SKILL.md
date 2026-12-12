@@ -1,8 +1,7 @@
 ---
 name: miniqmt-toolkit
 description: miniQMT 智能体工具 mqt.py 命令参考：运行时发现仓库能力、体检、配置、通道切换、健康检查、守护、备份升级、沙盒冒烟与技能漂移自检。
-version: 1.0.0
-metadata: {"openclaw":{"emoji":"🛠️","requires":{"anyBins":["python","python3","py"]}},"hermes":{"tags":["miniqmt","toolkit","cli","probe","sandbox"],"category":"finance","related_skills":["miniqmt-onboarding"]}}
+metadata: {"version":"1.0.0","openclaw":{"emoji":"🛠️","requires":{"anyBins":["python","python3","py"]}},"hermes":{"tags":["miniqmt","toolkit","cli","probe","sandbox"],"category":"finance","related_skills":["miniqmt-onboarding"]}}
 ---
 
 # mqt.py 工具箱

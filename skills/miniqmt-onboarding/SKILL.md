@@ -1,8 +1,7 @@
 ---
 name: miniqmt-onboarding
 description: miniQMT 新手 0→1 总入口：按阶段门禁带用户从空白 Windows 电脑到无人值守运行，并记录进度。不知道从哪开始时先用它。
-version: 1.0.0
-metadata: {"openclaw":{"emoji":"🧭","requires":{"anyBins":["python","python3","py"]}},"hermes":{"tags":["miniqmt","qmt","quant","onboarding","windows"],"category":"finance","related_skills":["miniqmt-env-setup","miniqmt-broker-qmt","miniqmt-run-control","miniqmt-unattended-ops"]}}
+metadata: {"version":"1.0.0","openclaw":{"emoji":"🧭","requires":{"anyBins":["python","python3","py"]}},"hermes":{"tags":["miniqmt","qmt","quant","onboarding","windows"],"category":"finance","related_skills":["miniqmt-env-setup","miniqmt-broker-qmt","miniqmt-run-control","miniqmt-unattended-ops"]}}
 ---
 
 # miniQMT 新手引导（总入口）

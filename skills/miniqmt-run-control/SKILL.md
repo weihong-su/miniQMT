@@ -1,8 +1,7 @@
 ---
 name: miniqmt-run-control
 description: 用 miniqmt.bat 菜单或等价 CLI 启停 miniQMT：模拟/实盘、指定账号、优雅/强制停止、状态与日志、全局自动操作总开关，含实盘门禁。
-version: 1.0.0
-metadata: {"openclaw":{"emoji":"▶️","requires":{"anyBins":["python","python3","py"]}},"hermes":{"tags":["miniqmt","launcher","miniqmt.bat","start","stop","simulation"],"category":"finance","related_skills":["miniqmt-web-gateway","miniqmt-unattended-ops"]}}
+metadata: {"version":"1.0.0","openclaw":{"emoji":"▶️","requires":{"anyBins":["python","python3","py"]}},"hermes":{"tags":["miniqmt","launcher","miniqmt.bat","start","stop","simulation"],"category":"finance","related_skills":["miniqmt-web-gateway","miniqmt-unattended-ops"]}}
 ---
 
 # miniQMT 启停与运行控制
@@ -63,6 +62,8 @@ python skills/miniqmt-toolkit/scripts/mqt.py launcher stop --timeout 30
 | `ENABLE_AUTO_OPERATION` 全局自动操作总开关 | 关闭时**所有自动策略不产生新委托** | **不持久化，每次重启后为关** | web1.0 顶部开关，或 `mqt autoop on --yes` |
 | `ENABLE_AUTO_TRADING` 自动止盈止损 | 非网格策略是否执行信号 | 持久化到数据库 | web1.0 开关 |
 | 网格会话自动/暂停 | 单个网格是否发单 | 持久化 | web1.0 网格详情 |
+
+关闭总开关后，普通卖出和网格买卖会停止自动重挂及后续提交重试，旧单回报和对账仍会继续。已送达券商的委托可能继续成交。按账号、证券和委托号核对终态，不能仅凭总开关已关就认定委托已撤。行情明确不可交易或健康策略拒绝时，重挂也会停止。
 
 > 无人值守的关键事实：**进程每次重启后总开关都是关的**。日终重启 + 早上守护拉起后，需要有人（或经授权的智能体）
 > 重新打开总开关，系统才会自动交易。见 `miniqmt-unattended-ops`。

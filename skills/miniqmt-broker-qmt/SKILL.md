@@ -1,8 +1,7 @@
 ---
 name: miniqmt-broker-qmt
 description: 指导安装券商 QMT 客户端、极简模式登录、定位 userdata_mini、生成 account_config.json，并只读验证 xtquant/xtdata/xttrader 连接。
-version: 1.0.0
-metadata: {"openclaw":{"emoji":"🏦","requires":{"anyBins":["python","python3","py"]}},"hermes":{"tags":["miniqmt","qmt","xtquant","xtdata","xttrader","broker"],"category":"finance","related_skills":["miniqmt-env-setup","miniqmt-run-control","miniqmt-trade-channel"]}}
+metadata: {"version":"1.0.0","openclaw":{"emoji":"🏦","requires":{"anyBins":["python","python3","py"]}},"hermes":{"tags":["miniqmt","qmt","xtquant","xtdata","xttrader","broker"],"category":"finance","related_skills":["miniqmt-env-setup","miniqmt-run-control","miniqmt-trade-channel"]}}
 ---
 
 # 券商 QMT 客户端与 xtquant

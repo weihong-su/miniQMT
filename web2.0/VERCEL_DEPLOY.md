@@ -147,17 +147,11 @@ cd web2.0
 # 安装依赖（仅首次）
 npm install
 
-# 生产构建
+npm test
 npm run build
 ```
 
-构建成功输出：
-```
-✓ built in 2.xx s
-dist/index.html         0.67 kB
-dist/assets/index-*.css  ~36 kB
-dist/assets/index-*.js   ~119 kB
-```
+构建会读取仓库根目录的 `release_version.json`。请保留上级目录中的版本文件。检查 `dist/index.html` 引用的脚本、样式和图标均存在，并确认 `manifest.webmanifest`、`registerSW.js`、`sw.js` 和 `workbox-*.js` 已生成。静态部署需上传完整的 `dist/` 内容。
 
 ### 3.2 部署到 Vercel
 
@@ -305,25 +299,21 @@ web2.0 通过 xtquant_manager 网关连接时，以下功能为**只读展示**�
 | 多账号切换 | ✅ 完整 | X-Account-Id 请求头隔离 |
 | 账号资产/状态 | ✅ 完整 | 可用余额/市值/总资产 |
 | 交易记录 | ✅ 完整 | 成交和委托记录 |
-| 参数设置面板 | 🔒 只读 | 修改保存需 Flask 直连模式 |
-| 自动操作总开关 | 🔒 不可用 | 需 Flask 直连模式 |
-| 模拟买入/清空/导入/初始化 | 🔒 不可用 | 需 Flask 直连模式 |
-| 动态止盈控制 | 🔒 不可用 | 需 Flask 直连模式 |
-| SSE 实时推送 | 🔒 不可用 | 依赖 3s/10s 轮询更新 |
+| 参数和自动操作开关 | 🔒 只读 | 修改请使用本机 web1.0 |
+| 模拟买入、清空、导入、初始化、动态止盈控制 | 🔒 不可用 | 操作请使用本机 web1.0 |
+| SSE 实时推送 | 🔒 不可用 | 网关模式使用分级轮询 |
 
-如需完整功能（配置管理/自动操作总开关/模拟交易），请使用 Flask 直连模式：
-- 通过 miniqmt.bat 菜单 [7] → 选择 `web1.0 (Flask :5000起)`
-- 或在连接设置中切换到「直连模式」并为每个账户配置独立 Flask 地址
+web2.0 的网关和 Flask 直连模式均为只读。直连模式可为每个账户配置独立的 Flask 地址，写操作请打开本机 web1.0 操作台。
 
 ---
 
 ## 7. 后续更新部署
 
-### v3.9.8 版本号与浏览器缓存
+### 核对版本号与浏览器缓存
 
-miniQMT 发布版本由仓库根目录 `release_version.json` 提供，当前为 **v3.9.8**。它在 Vite 构建阶段注入页面标题；更新源码后必须重新 `npm run build` 并部署新的 `dist/`，只改 JSON 不会更新已部署页面。
+Vite 从根目录 `release_version.json` 读取 `releaseVersion` 并注入页面标题。前端源码或版本文件变更后，重新执行 `npm run build` 并部署新的 `dist/`。`web2.0/package.json` 的 `version` 仅表示前端包版本。
 
-`web2.0/package.json` 的 `2.0.0` 是前端包元数据，不用于 miniQMT 发布版本。部署后检查浏览器标题为 `MiniQMT Web2 - v3.9.8`；已安装 PWA 的用户应关闭旧页面并重新打开，必要时刷新以接收新的 Service Worker。web2.0 仍保持只读，配置、交易和运行数据清理使用各自操作入口。
+部署后，分别在新浏览器会话和已安装的 PWA 中核对标题 `MiniQMT Web2 - <releaseVersion>`。若 PWA 仍显示旧版本，关闭旧页面并重新打开，检查 Service Worker 是否更新，以及当前脚本和样式是否能正常加载。
 
 
 ### 自动买入与尾盘服务部署边界

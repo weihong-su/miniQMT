@@ -10,6 +10,7 @@
 | 启动后窗口一闪而过 | `logs/account_<账号>.log` 尾部 | 依赖缺失、配置 JSON 错误、通道开关冲突 | `mqt doctor`；`mqt channel status` |
 | `/api/connection/status` connected=false | QMT 客户端 | 未登录/非极简模式/夜间断开 | 重新登录客户端；09:25 盘前会自动重连 |
 | 系统在跑但不下单 | `mqt autoop status` | 全局自动操作总开关为关（重启后默认关）/ 自动止盈止损关 / 网格暂停 / 非交易时间 / 行情健康门禁拦截 | 逐项检查；`/api/market/health` 看行情评分 |
+| 撤单或废单后没有重挂 | 按账号、证券及原委托号查终态和剩余数量 | 总开关已关、行情 `_tradable=false`、健康策略拒绝、网格会话暂停或重挂次数用尽 | 核对 `[REORDER]` 或 `[网格]` 日志和券商回报，确认无在途委托，勿凭同股回报或原信号价直接补单 |
 | 持仓数据不更新 | `/api/status` 的 `dataStatus` | QMT 查询超时；`[TIMEOUT_LEAK]` 增长 | 检查客户端；必要时重启客户端与 miniQMT |
 | web1.0 401 | — | 设置了 `QMT_API_TOKEN` | 登录框输入 Token（在 `.env` 中） |
 | web2.0 无数据 | `xqm-status` | 网关未运行 / 未填 Token / 主程序未运行 | 技能 `miniqmt-web-gateway` |

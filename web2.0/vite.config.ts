@@ -26,7 +26,7 @@ export default defineConfig({
     vue(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['favicon.ico', 'icon-192.png', 'icon-512.png'],
+      includeManifestIcons: false,
       manifest: {
         name: 'miniQMT 持仓监控',
         short_name: 'miniQMT',

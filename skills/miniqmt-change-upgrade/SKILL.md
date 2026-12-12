@@ -1,8 +1,7 @@
 ---
 name: miniqmt-change-upgrade
 description: miniQMT 变更与升级：停机备份后 git pull、依赖与 web2.0 重建、能力差异与技能自检、配置变更、回归测试、回滚与故障排查。
-version: 1.0.0
-metadata: {"openclaw":{"emoji":"🔄","requires":{"bins":["git"],"anyBins":["python","python3","py"]}},"hermes":{"tags":["miniqmt","upgrade","git","backup","rollback","troubleshooting"],"category":"finance","related_skills":["miniqmt-unattended-ops","miniqmt-toolkit"]}}
+metadata: {"version":"1.0.0","openclaw":{"emoji":"🔄","requires":{"bins":["git"],"anyBins":["python","python3","py"]}},"hermes":{"tags":["miniqmt","upgrade","git","backup","rollback","troubleshooting"],"category":"finance","related_skills":["miniqmt-unattended-ops","miniqmt-toolkit"]}}
 ---
 
 # 变更、升级与排障
@@ -22,7 +21,7 @@ python skills/miniqmt-toolkit/scripts/mqt.py watchdog stop-all       # 停止账
 python skills/miniqmt-toolkit/scripts/mqt.py upgrade --apply         # 备份 → git pull --ff-only → 依赖有变则重装 → 打印能力差异
 python skills/miniqmt-toolkit/scripts/mqt.py selfcheck               # 技能文档是否仍与代码一致
 python skills/miniqmt-toolkit/scripts/mqt.py doctor --sort
-python skills/miniqmt-toolkit/scripts/mqt.py web build               # 仅当提示 web2.0 源码有变化且在用 web2.0
+python skills/miniqmt-toolkit/scripts/mqt.py web build               # 使用 web2.0 且前端或 release_version.json 变化时执行
 python skills/miniqmt-toolkit/scripts/mqt.py launcher start --simulation   # 先模拟验证
 python skills/miniqmt-toolkit/scripts/mqt.py health
 ```
@@ -36,8 +35,7 @@ python skills/miniqmt-toolkit/scripts/mqt.py health
 2. `mqt selfcheck` 若报告技能引用失效，按 `probe` 的新结果执行，并在对话结束时提醒用户/维护者更新 `skills/`。
 3. 新增的开关默认值以 `config.py` 为准，不要擅自打开。
 
-**本地改过受控文件**（例如通过 `mqt channel set xqm --allow-source-edit` 改了 `config.py`）时 `--ff-only` 可能失败：
-向用户说明后，选择 `git stash` → 升级 → `git stash pop`（冲突时人工合并），或先 `mqt channel set direct` 还原再升级。
+**本地改过受控文件**时 `--ff-only` 可能失败。先检查 `git status` 和冲突涉及的文件，征得用户同意后再暂存本地改动、升级和恢复。当前 XQM、IPC、RPC 的通道选择保存在 `.env`，切换通道无法还原源码改动。
 
 ## 回滚
 
@@ -63,15 +61,18 @@ git checkout <升级前提交> -- .              # 或 git reset --hard <提交>
 
 `.env` 与系统环境变量同名时**系统环境变量优先**（`mqt env list` 会标出被覆盖的键）。
 
-## 回归测试（改过代码或升级后，非交易时段）
+## 升级后验证
+
+仅更新 Web 2.0 时，按 [Web 构建与验收](../miniqmt-web-gateway/SKILL.md) 核对版本、资源和 PWA 缓存。仅更新技能时，运行 `mqt selfcheck` 和工具箱单元测试。
+
+交易功能变更后，在非交易时段从仓库根目录运行隔离模拟回归，使用独立输出目录保留每次证据。
 
 ```powershell
-.venv\Scripts\python.exe test/run_integration_regression_tests.py --fast           # 约 5 分钟
-.venv\Scripts\python.exe test/run_integration_regression_tests.py --list-groups
-.venv\Scripts\python.exe test/run_integration_regression_tests.py --all            # 全量，耗时较长
+$output = 'docs/reports/upgrade_' + (Get-Date -Format 'yyyyMMdd_HHmmss')
+.\.venv\Scripts\python.exe -B -X utf8 test/run_ipc_audit.py --grouped-regression --output $output
 ```
 
-回归运行器会先备份生产数据库；测试报告生成在 test 目录下的 integration_test_report.md。
+核对 `grouped_report.json` 的分组清单与 `test/integration_test_config.json` 一致。分别报告含 `fast` 的执行次数与去重用例数。失败、错误、跳过、加载失败或未完成的运行均需说明。正式发布还要按 [发布流程与验收](../../docs/site/miniqmt/releasing.md) 核验远端结果。
 
 ## 故障排查
 

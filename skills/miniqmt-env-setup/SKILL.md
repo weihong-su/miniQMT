@@ -1,8 +1,7 @@
 ---
 name: miniqmt-env-setup
 description: 在 Windows 上为 miniQMT 自动配置环境：安装 git 与 uv、克隆仓库、建 Python 3.9 虚拟环境、装依赖、写 launcher.ini，并用 doctor 验收。
-version: 1.0.0
-metadata: {"openclaw":{"emoji":"🧰","requires":{"anyBins":["powershell","pwsh","python","python3"]}},"hermes":{"tags":["miniqmt","setup","uv","python","git","windows"],"category":"finance","related_skills":["miniqmt-onboarding","miniqmt-broker-qmt","miniqmt-toolkit"]}}
+metadata: {"version":"1.0.0","openclaw":{"emoji":"🧰","requires":{"anyBins":["powershell","pwsh","python","python3"]}},"hermes":{"tags":["miniqmt","setup","uv","python","git","windows"],"category":"finance","related_skills":["miniqmt-onboarding","miniqmt-broker-qmt","miniqmt-toolkit"]}}
 ---
 
 # miniQMT 环境配置
