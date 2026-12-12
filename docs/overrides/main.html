@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+
+{% block scripts %}
+<script id="miniqmt-release-version">
+(() => {
+  // 主题读取会话缓存前同步版本，保留已有星标和分叉数。
+  const version = {{ config.extra.release_version | tojson }};
+  const facts = __md_get("__source", sessionStorage);
+  if (facts && facts.version !== version) {
+    facts.version = version;
+    __md_set("__source", facts, sessionStorage);
+  }
+})();
+</script>
+{{ super() }}
+{% endblock %}

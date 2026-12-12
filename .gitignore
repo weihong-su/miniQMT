@@ -90,6 +90,8 @@ test/*_report.md
 docs/*
 !docs/plans/
 !docs/site/
+!docs/hooks/
+!docs/overrides/
 
 # 注意：test/ 目录已改为跟踪，包含正式的回归测试套件
 # 如需忽略test目录下的临时文件，请使用具体规则，如：

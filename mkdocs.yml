@@ -8,8 +8,12 @@ site_dir: site
 edit_uri: edit/main/docs/site/
 copyright: "Business Source License 1.1 &mdash; 商业用途需获授权 &bull; 2030-04-13 后转 MIT"
 
+hooks:
+  - docs/hooks/release_version.py
+
 theme:
   name: material
+  custom_dir: docs/overrides
   language: zh
   palette:
     - media: "(prefers-color-scheme: light)"
