@@ -152,6 +152,22 @@ class TestGridRejectedOrderRetry(GridMeceRegressionBase):
             self.manager.handle_order_callback(FakeOrderInfo('ORDER_CANCELED', status=54))
             reorder.assert_not_called()
 
+    @patch.object(config, 'ENABLE_AUTO_OPERATION', True)
+    def test_reorder_quote_health_denial_blocks_rejected_grid_sell(self):
+        session = self.make_session()
+        self._register_sell(session)
+        quote = {'lastPrice': 10.5, '_source': 'QMT_IPC', '_tradable': True}
+        data_manager = self.position_manager.data_manager
+        data_manager.get_latest_data.return_value = quote
+        data_manager.is_quote_tradable.return_value = False
+
+        self.assertTrue(self.manager.handle_order_callback(FakeOrderInfo('ORDER_REJ', status=57)))
+        self.executor.sell_stock.assert_not_called()
+        data_manager.is_quote_tradable.assert_called_once_with(session.stock_code, quote)
+        self.assertEqual(self.db.get_grid_order('ORDER_REJ')['status'], 'rejected')
+        self.assertFalse(self.manager.pending_grid_orders)
+
+    @patch.object(config, 'ENABLE_AUTO_OPERATION', True)
     def test_execute_grid_trade_sell_rejected_then_retried(self):
         """端到端：卖出废单后走生产路径重挂一次（execute_grid_trade → plan → submit）。"""
         session = self.make_session()
@@ -413,6 +429,7 @@ class TestGridBuyRejectedOrderRetry(GridMeceRegressionBase):
         self.assertEqual(kwargs['volume'] % 100, 0)
         self.assertIn('ORDER_BUY_E2E', self.manager.pending_grid_orders)
 
+    @patch.object(config, 'ENABLE_AUTO_OPERATION', True)
     def test_execute_grid_trade_buy_rejected_then_retried(self):
         """端到端：买入废单后清冷却并按原信号重挂一次，两次都用对手价。"""
         session = self.make_session(max_investment=10000)

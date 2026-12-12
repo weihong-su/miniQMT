@@ -465,6 +465,59 @@ class TestGridLiveOrderConfirmation(unittest.TestCase):
         self.assertEqual(db_order['status'], 'cancel_requested')
         self.assertEqual(db_order['reorder_after_cancel'], 1)
 
+    @patch.object(config, 'ENABLE_AUTO_OPERATION', True)
+    def test_reorder_global_disabled_during_grid_quote_lookup(self):
+        config.ENABLE_SIMULATION_MODE = False
+        config.GRID_CONFIRM_LIVE_ORDER_BY_DEAL = True
+        config.GRID_PENDING_ORDER_AUTO_REORDER = True
+        config.GRID_ENABLE_PRICE_LIMIT_GUARD = False
+        session = self._make_session()
+        self.executor.buy_stock.return_value = {'order_id': 'ORDER_TIMEOUT'}
+        self.assertTrue(self.manager.execute_grid_trade(self._buy_signal(session)))
+        self.manager.pending_grid_orders['ORDER_TIMEOUT'].update(status='cancel_requested', reorder_after_cancel=True)
+        self.executor.buy_stock.reset_mock()
+
+        def disable_and_return_quote(stock_code):
+            config.ENABLE_AUTO_OPERATION = False
+            return {'lastPrice': 10.0}
+
+        self.position_manager.data_manager.get_latest_data.side_effect = disable_and_return_quote
+        self.assertTrue(self.manager.handle_order_callback(FakeOrderInfo('ORDER_TIMEOUT', status=54)))
+        self.assertFalse(config.ENABLE_AUTO_OPERATION)
+        self.executor.buy_stock.assert_not_called()
+        self.executor.sell_stock.assert_not_called()
+        self.assertEqual(self.db.get_grid_order('ORDER_TIMEOUT')['status'], 'canceled')
+        self.assertFalse(self.manager.pending_grid_orders)
+        self.assertFalse(self.manager.submitting_grid_orders)
+        self.assertFalse(self.manager.trackers[session.id].waiting_callback)
+
+    @patch.object(config, 'ENABLE_AUTO_OPERATION', True)
+    def test_reorder_quote_nested_denial_finishes_grid_cancel(self):
+        config.ENABLE_SIMULATION_MODE = False
+        config.GRID_CONFIRM_LIVE_ORDER_BY_DEAL = True
+        config.GRID_PENDING_ORDER_AUTO_REORDER = True
+        config.GRID_ENABLE_PRICE_LIMIT_GUARD = False
+        session = self._make_session()
+        self.executor.buy_stock.return_value = {'order_id': 'ORDER_TIMEOUT'}
+        self.assertTrue(self.manager.execute_grid_trade(self._buy_signal(session)))
+        self.manager.pending_grid_orders['ORDER_TIMEOUT'].update(status='cancel_requested', reorder_after_cancel=True)
+        self.executor.buy_stock.reset_mock()
+        data_manager = self.position_manager.data_manager
+        data_manager.get_latest_data.reset_mock()
+        data_manager.get_latest_data.return_value = {
+            '000001': {'lastPrice': 10.0, '_source': 'QMT_IPC', '_tradable': False}
+        }
+        data_manager.is_quote_tradable.return_value = True
+
+        self.assertTrue(self.manager.handle_order_callback(FakeOrderInfo('ORDER_TIMEOUT', status=54)))
+        data_manager.get_latest_data.assert_called_once_with(session.stock_code)
+        self.executor.buy_stock.assert_not_called()
+        self.assertEqual(self.db.get_grid_order('ORDER_TIMEOUT')['status'], 'canceled')
+        self.assertFalse(self.manager.pending_grid_orders)
+        self.assertFalse(self.manager.submitting_grid_orders)
+        self.assertFalse(self.manager.trackers[session.id].waiting_callback)
+
+    @patch.object(config, 'ENABLE_AUTO_OPERATION', True)
     def test_cancel_confirm_reorders_once_after_timeout_cancel(self):
         """超时撤单收到54确认后，按最新行情自动重挂一次"""
         config.ENABLE_SIMULATION_MODE = False
@@ -498,6 +551,7 @@ class TestGridLiveOrderConfirmation(unittest.TestCase):
         self.assertNotIn('ORDER_TIMEOUT', self.manager.pending_grid_orders)
         self.assertIn('ORDER_REORDERED', self.manager.pending_grid_orders)
         self.executor.buy_stock.assert_called_once()
+        self.assertTrue(self.executor.buy_stock.call_args.kwargs['signal_info']['is_reorder'])
         old_order = self.db.get_grid_order('ORDER_TIMEOUT')
         new_order = self.db.get_grid_order('ORDER_REORDERED')
         self.assertEqual(old_order['status'], 'canceled')
@@ -507,6 +561,7 @@ class TestGridLiveOrderConfirmation(unittest.TestCase):
         self.assertTrue(tracker.waiting_callback)
         self.assertEqual(tracker.direction, 'falling')
 
+    @patch.object(config, 'ENABLE_AUTO_OPERATION', True)
     def test_reorder_max_attempts_blocks_second_reorder(self):
         """达到最大重挂次数后，超时撤单完成不再自动重挂"""
         config.ENABLE_SIMULATION_MODE = False

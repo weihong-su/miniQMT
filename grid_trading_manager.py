@@ -2267,7 +2267,7 @@ class GridTradingManager:
                 return getattr(obj, name)
         return default
 
-    def _extract_price_from_quote(self, quote, stock_code: str):
+    def _extract_price_from_quote(self, quote, stock_code: str, is_reorder=False):
         """从不同行情结构中提取最新价"""
         if not quote:
             return None
@@ -2282,6 +2282,10 @@ class GridTradingManager:
                     break
 
         if isinstance(data, dict):
+            if is_reorder and (quote.get('_tradable') is False or data.get('_tradable') is False or
+                               not self.position_manager.data_manager.is_quote_tradable(stock_code, data)):
+                logger.warning(f"[网格] {stock_code} 行情不可用于交易，放弃重挂")
+                return None
             for field in ('lastPrice', 'last_price', 'price', 'close', 'lastClose'):
                 value = data.get(field)
                 if value is not None:
@@ -2292,13 +2296,13 @@ class GridTradingManager:
                         continue
         return None
 
-    def _get_latest_price_for_signal(self, stock_code: str, position_snapshot=None):
+    def _get_latest_price_for_signal(self, stock_code: str, position_snapshot=None, is_reorder=False):
         """执行前获取实时行情价格；拿不到盘口价时不使用持仓缓存价替代"""
         try:
             data_manager = getattr(self.position_manager, 'data_manager', None)
             if data_manager and hasattr(data_manager, 'get_latest_data'):
                 quote = data_manager.get_latest_data(stock_code)
-                price = self._extract_price_from_quote(quote, stock_code)
+                price = self._extract_price_from_quote(quote, stock_code, is_reorder=is_reorder)
                 if price is not None:
                     return price
         except Exception as e:
@@ -3101,6 +3105,9 @@ class GridTradingManager:
 
     def _reorder_grid_order_after_cancel(self, pending_snapshot: dict) -> bool:
         """网格委托撤单确认后，以原信号为锚点重新挂单。"""
+        if not config.is_global_monitor_enabled():
+            logger.info(f"[网格] 自动操作已关闭，放弃重挂 委托号={pending_snapshot.get('order_id')}")
+            return False
         if not getattr(config, 'GRID_PENDING_ORDER_AUTO_REORDER', True):
             return False
         if getattr(config, 'ENABLE_SIMULATION_MODE', True):
@@ -3143,7 +3150,8 @@ class GridTradingManager:
         except Exception as e:
             logger.warning(f"[网格] 预取持仓失败(将按原逻辑降级): {e}")
 
-        latest_price = self._get_latest_price_for_signal(stock_code, position_snapshot=position_snapshot)
+        latest_price = self._get_latest_price_for_signal(
+            stock_code, position_snapshot=position_snapshot, is_reorder=True)
         if latest_price is None:
             logger.error(f"[网格] 无法获取最新行情，放弃重挂 委托号={parent_order_id}, stock={stock_code}")
             return False
@@ -3533,18 +3541,17 @@ class GridTradingManager:
 
     def _submit_grid_order_outside_lock(self, plan: dict):
         """锁外调用券商下单接口。"""
-        if plan['side'] == 'BUY':
-            return self.executor.buy_stock(
-                stock_code=plan['stock_code'],
-                volume=plan['volume'],
-                price=plan['order_price'],
-                strategy=config.GRID_STRATEGY_NAME
-            )
-        return self.executor.sell_stock(
+        is_reorder = bool(plan.get('parent_order_id'))
+        if is_reorder and not config.is_global_monitor_enabled():
+            logger.info(f"[网格] 提交前自动操作已关闭，放弃重挂 委托号={plan['parent_order_id']}")
+            return None
+        submit = self.executor.buy_stock if plan['side'] == 'BUY' else self.executor.sell_stock
+        return submit(
             stock_code=plan['stock_code'],
             volume=plan['volume'],
             price=plan['order_price'],
-            strategy=config.GRID_STRATEGY_NAME
+            strategy=config.GRID_STRATEGY_NAME,
+            **({'signal_info': {'is_reorder': True}} if is_reorder else {})
         )
 
     def _mark_order_accepted_unlocked(self, session: GridSession, plan: dict, order_id: str) -> bool:

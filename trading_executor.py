@@ -2048,6 +2048,9 @@ class TradingExecutor:
                     return None
 
                 while retry_count < max_retries:
+                    if signal_info and signal_info.get('is_reorder') and not config.is_global_monitor_enabled():
+                        logger.info(f"[REORDER] {formatted_stock_code} 自动操作已关闭，停止买入重挂")
+                        return None
                     try:
                         # 使用position_manager中的easy_qmt_trader进行买入
                         order_remark = "ab_" + request_id[:24] if request_id else f"auto_{strategy}"
@@ -2390,6 +2393,9 @@ class TradingExecutor:
                     return None
 
                 while retry_count < max_retries:
+                    if signal_info and signal_info.get('is_reorder') and not config.is_global_monitor_enabled():
+                        logger.info(f"[REORDER] {formatted_stock_code} 自动操作已关闭，停止卖出重挂")
+                        return None
                     try:
                         # 参考buy_stock：使用easy_qmt_trader进行卖出
                         order_remark = f"auto_{strategy}"

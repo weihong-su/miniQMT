@@ -1823,8 +1823,7 @@ def sse():
     def event_stream():
         last_positions_version = 0
         prev_data = None
-        last_push_time = time.time()  # 🔧 新增：记录上次推送时间
-        FORCE_PUSH_INTERVAL = 5.0  # 🔧 强制推送间隔（秒）
+        last_push_time = time.monotonic()
 
         while True:
             try:
@@ -1832,13 +1831,12 @@ def sse():
                 version_info = position_manager.get_data_version_info()
                 current_version = version_info['version']
                 data_changed = version_info['changed']
-                current_time = time.time()
+                current_time = time.monotonic()
 
                 # 获取基础数据
                 account_info = get_account_info_cached()
 
                 current_data = {
-                    'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
                     'account_info': {
                         'available': account_info.get('available', 0),
                         'market_value': account_info.get('market_value', 0),
@@ -1865,30 +1863,17 @@ def sse():
                     if current_version < last_positions_version:
                         logger.warning(f"⚠️ 检测到版本号回退: v{last_positions_version} → v{current_version} (系统可能已重启)")
 
-                    current_data['positions_update'] = {
-                        'version': current_version,
-                        'changed': True
-                    }
-                    last_positions_version = current_version
                     logger.debug(f"SSE推送持仓数据变化通知: v{current_version}")
-                else:
-                    # 即使版本未变化，也添加字段（标记为未变化）
-                    current_data['positions_update'] = {
-                        'version': current_version,
-                        'changed': False
+
+                heartbeat_due = current_time - last_push_time >= config.WEB_SSE_HEARTBEAT_SECONDS
+                if version_changed or current_data != prev_data or heartbeat_due:
+                    payload = {
+                        'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                        **current_data,
+                        'positions_update': {'version': current_version, 'changed': version_changed}
                     }
-
-                # 🔧 修改推送逻辑：数据变化或超过5秒都要推送
-                should_push = False
-                if current_data != prev_data:
-                    should_push = True
-                    logger.debug("SSE推送：数据变化")
-                elif current_time - last_push_time >= FORCE_PUSH_INTERVAL:
-                    should_push = True
-                    logger.debug("SSE推送：定时推送（5秒）")
-
-                if should_push:
-                    yield f"data: {json.dumps(current_data)}\n\n"
+                    yield f"data: {json.dumps(payload)}\n\n"
+                    last_positions_version = current_version
                     prev_data = current_data
                     last_push_time = current_time
 

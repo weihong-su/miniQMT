@@ -269,6 +269,7 @@ class TestGridOrderOutsideLock(GridLifecycleLedgerBase):
         self.executor.buy_stock.assert_not_called()
 
 
+@patch.object(config, 'ENABLE_AUTO_OPERATION', True)
 class TestGridDeferredReorder(GridLifecycleLedgerBase):
     def prepare_cancel(self, side='BUY'):
         config.ENABLE_SIMULATION_MODE = False
@@ -421,6 +422,16 @@ class TestGridDeferredReorder(GridLifecycleLedgerBase):
         self.assertFalse(self.manager.pending_grid_orders)
         self.assertFalse(self.manager.submitting_grid_orders)
         self.assertEqual(self.db.get_grid_order('ORDER_OLD')['status'], 'canceled')
+
+    def test_reorder_global_off_before_async_submission_releases_reservations(self):
+        order, _, submit = self.prepare_cancel()
+        with self.blocked_reorder(order, '_submit_grid_order_outside_lock'):
+            config.ENABLE_AUTO_OPERATION = False
+        self.assertEqual(submit.call_count, 1)
+        self.assertFalse(self.manager.pending_grid_orders)
+        self.assertFalse(self.manager.submitting_grid_orders)
+        self.assertEqual(self.db.get_grid_order('ORDER_OLD')['status'], 'canceled')
+        self.assertIsNone(self.db.get_grid_order('ORDER_NEW'))
 
     def test_pause_during_preparation_prevents_submission(self):
         order, _, submit = self.prepare_cancel()

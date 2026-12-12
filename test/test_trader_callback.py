@@ -546,6 +546,50 @@ class TestTraderCallback(TestBase):
                     self.assertTrue(self.wait_for_condition(lambda: reorder.called))
                     self.assertEqual(reorder.call_args.args[2]["volume"], 700)
 
+    def test_cancel_callback_requires_matching_stock_and_order_id(self):
+        for status in (53, 54):
+            for code, order_id in [('301560.SZ', 1002), ('301560.SZ', None),
+                                   ('301560.SZ', ''), ('002441.SZ', 1001)]:
+                with self.subTest(status=status, code=code, order_id=order_id):
+                    self.pm.track_order('301560', 1001, 'stop_loss', {'volume': 1000})
+                    pending = self.pm.pending_orders['301560']
+                    pending.update(status='cancel_requested', reorder_after_cancel=True)
+                    before = dict(pending)
+                    with patch.object(self.pm, '_request_immediate_position_refresh'), \
+                            patch('position_manager.threading.Thread') as worker:
+                        self.pm._on_order_callback(_FakeOrder(
+                            code, status, order_id, traded_volume=300))
+                        worker.assert_not_called()
+                    self.assertEqual(self.pm.pending_orders['301560'], before)
+
+    def test_late_cancel_does_not_consume_replacement_order(self):
+        self.pm.track_order('301560', 1002, 'stop_loss', {'volume': 1000})
+        self.pm.pending_orders['301560'].update(
+            status='cancel_requested', reorder_after_cancel=True, filled_volume=200)
+        with patch.object(self.pm, '_reorder_after_cancel') as reorder:
+            self.assertFalse(self.pm._confirm_canceled_order('301560', 1001, '迟到回报'))
+            reorder.assert_not_called()
+            self.assertTrue(self.pm._confirm_canceled_order('301560.SZ', '1002', '查询确认'))
+            self.assertFalse(self.pm._confirm_canceled_order('301560', 1002, '重复回报'))
+            reorder.assert_called_once_with('301560', 'stop_loss', {'volume': 800})
+        self.assertNotIn('301560', self.pm.pending_orders)
+
+    def test_cancel_query_ignores_conflicting_order_identity(self):
+        self.pm.qmt_connected = True
+        self.pm.qmt_trader = MagicMock()
+        for code, order_id in [('301560.SZ', 1002), ('002441.SZ', 1001)]:
+            with self.subTest(code=code, order_id=order_id):
+                self.pm.track_order('301560', 1001, 'stop_loss', {'volume': 1000})
+                pending = self.pm.pending_orders['301560']
+                pending.update(status='cancel_requested', reorder_after_cancel=True)
+                before = dict(pending)
+                self.pm.qmt_trader.xt_trader.query_stock_order.return_value = _FakeOrder(
+                    code, 54, order_id, traded_volume=300)
+                with patch.object(self.pm, '_reorder_after_cancel') as reorder:
+                    self.pm._handle_timeout_order(dict(pending))
+                    reorder.assert_not_called()
+                self.assertEqual(self.pm.pending_orders['301560'], before)
+
     def test_b14_query_cancel_uses_broker_fill_when_trade_push_is_missing(self):
         """撤单终态查询发现漏推的成交量时，重挂量也不能包含已成交部分。"""
         self.pm.track_order("301560", 1001, "stop_loss", {"volume": 1000})
@@ -1061,6 +1105,53 @@ class TestTraderCallback(TestBase):
         self.assertEqual(self.pm.pending_orders[stock_code]["status"], "cancel_requested")
         self.assertTrue(self.pm.pending_orders[stock_code]["reorder_after_cancel"])
 
+    @patch.object(config, 'ENABLE_AUTO_OPERATION', False)
+    @patch.object(config, 'PENDING_ORDER_AUTO_REORDER', True)
+    def test_reorder_global_off_finishes_canceled_and_rejected_orders(self):
+        self.pm.data_manager = MagicMock()
+        self.pm.data_manager.get_latest_data.return_value = {'lastPrice': 44.02, 'bid3': 43.95}
+        for confirm in (self.pm._confirm_canceled_order, self.pm._confirm_rejected_order):
+            with self.subTest(confirm=confirm.__name__), patch('trading_executor.get_trading_executor') as executor:
+                self.pm.track_order('301560', 1001, 'stop_loss', {'volume': 1000})
+                self.pm.pending_orders['301560'].update(status='cancel_requested', reorder_after_cancel=True)
+                self.assertTrue(confirm('301560', 1001, '测试'))
+                self.assertNotIn('301560', self.pm.pending_orders)
+                executor.return_value.sell_stock.assert_not_called()
+
+    @patch.object(config, 'ENABLE_AUTO_OPERATION', True)
+    def test_reorder_global_disabled_during_quote_lookup(self):
+        def disable_and_return_quote(stock_code):
+            config.ENABLE_AUTO_OPERATION = False
+            return {'lastPrice': 44.02, 'bid3': 43.95}
+
+        self.pm.data_manager = MagicMock()
+        self.pm.data_manager.get_latest_data.side_effect = disable_and_return_quote
+        with patch('trading_executor.get_trading_executor') as executor:
+            self.pm._reorder_after_cancel('301560', 'stop_loss', {'volume': 1000})
+            self.pm.data_manager.get_latest_data.assert_called_once()
+            executor.return_value.sell_stock.assert_not_called()
+
+    @patch.object(config, 'ENABLE_AUTO_OPERATION', True)
+    def test_reorder_quote_forbidden_even_with_original_signal_price(self):
+        self.pm.data_manager = MagicMock()
+        self.pm.data_manager.is_quote_tradable.return_value = True
+        self.pm.data_manager.get_latest_data.return_value = {'_tradable': False, 'bid3': 43.95}
+        with patch('trading_executor.get_trading_executor') as executor:
+            self.pm._reorder_after_cancel('301560', 'stop_loss', {'volume': 1000, 'current_price': 44.08})
+            executor.assert_not_called()
+
+    @patch.object(config, 'ENABLE_AUTO_OPERATION', True)
+    def test_reorder_quote_health_denial_prevents_submission(self):
+        quote = {'_source': 'QMT_IPC', '_tradable': True, 'lastPrice': 44.02, 'bid3': 43.95}
+        self.pm.data_manager = MagicMock()
+        self.pm.data_manager.get_latest_data.return_value = quote
+        self.pm.data_manager.is_quote_tradable.return_value = False
+        with patch('trading_executor.get_trading_executor') as executor:
+            self.pm._reorder_after_cancel('301560', 'stop_loss', {'volume': 1000})
+            executor.assert_not_called()
+            self.pm.data_manager.is_quote_tradable.assert_called_once_with('301560', quote)
+
+    @patch.object(config, 'ENABLE_AUTO_OPERATION', True)
     def test_d5b_cancel_callback_reorders_after_cancel_confirmed(self):
         """收到 54=已撤 回调后才重挂，新委托不应被旧委托清理逻辑误删"""
         stock_code = "301560"
@@ -1112,6 +1203,7 @@ class TestTraderCallback(TestBase):
         self.assertIn(stock_code, self.pm.pending_orders)
         self.assertEqual(self.pm.pending_orders[stock_code]["order_id"], new_order_id)
 
+    @patch.object(config, 'ENABLE_AUTO_OPERATION', True)
     def test_d5c_cancel_status_query_reorders_without_callback(self):
         """没有撤单回调时，后续状态查询到 54=已撤 也应触发重挂"""
         stock_code = "301560"
@@ -1150,6 +1242,7 @@ class TestTraderCallback(TestBase):
         self.assertIn(stock_code, self.pm.pending_orders)
         self.assertEqual(self.pm.pending_orders[stock_code]["order_id"], new_order_id)
 
+    @patch.object(config, 'ENABLE_AUTO_OPERATION', True)
     def test_d5e_reorder_rejects_buy_side_order(self):
         """买入委托(order_side=BUY)撤单后不得被反手卖出"""
         self.pm.data_manager = MagicMock()
@@ -1167,6 +1260,7 @@ class TestTraderCallback(TestBase):
         # 门控应在取行情之前拦截，避免无谓的行情查询
         self.pm.data_manager.get_latest_data.assert_not_called()
 
+    @patch.object(config, 'ENABLE_AUTO_OPERATION', True)
     def test_d5f_reorder_allows_explicit_sell_side_order(self):
         """卖出委托(order_side=SELL)不受方向门控影响，正常重挂"""
         self.pm.data_manager = MagicMock()
@@ -1191,6 +1285,7 @@ class TestTraderCallback(TestBase):
             "reorder_take_profit_half"
         )
 
+    @patch.object(config, 'ENABLE_AUTO_OPERATION', True)
     def test_d5g_reorder_allows_legacy_sell_signal_without_order_side(self):
         """历史 signal_info 缺 order_side 时，按卖出信号类型兜底放行"""
         self.pm.data_manager = MagicMock()
@@ -1215,6 +1310,7 @@ class TestTraderCallback(TestBase):
                 f"reorder_{signal_type}"
             )
 
+    @patch.object(config, 'ENABLE_AUTO_OPERATION', True)
     def test_d5h_reorder_rejects_unknown_signal_without_order_side(self):
         """方向无法判定时保守放弃重挂，不下任何单"""
         self.pm.data_manager = MagicMock()
@@ -1230,6 +1326,7 @@ class TestTraderCallback(TestBase):
         mock_executor.sell_stock.assert_not_called()
         self.pm.data_manager.get_latest_data.assert_not_called()
 
+    @patch.object(config, 'ENABLE_AUTO_OPERATION', True)
     def test_d5i_buy_order_timeout_does_not_trigger_reverse_sell(self):
         """端到端：补仓买单超时撤单后，全链路不得产生卖出委托"""
         stock_code = "301560"
@@ -1398,6 +1495,7 @@ class TestTraderCallback(TestBase):
     # Group E: 重新挂单（_reorder_after_cancel）
     # ===================================================================
 
+    @patch.object(config, 'ENABLE_AUTO_OPERATION', True)
     def test_e1_reorder_uses_correct_param_names_volume_price(self):
         """_reorder_after_cancel 调用 sell_stock 时参数名应为 volume/price"""
         stock_code = "301560"
@@ -1419,7 +1517,9 @@ class TestTraderCallback(TestBase):
         self.assertNotIn("sell_price", kwargs, "不应使用 sell_price 参数名")
         self.assertIn("volume", kwargs, "应使用 volume 参数名")
         self.assertIn("price", kwargs, "应使用 price 参数名")
+        self.assertTrue(kwargs['signal_info']['is_reorder'])
 
+    @patch.object(config, 'ENABLE_AUTO_OPERATION', True)
     def test_e1b_reorder_best_falls_back_when_bid3_zero(self):
         """对手价模式下买三价为0时，应降级使用有效行情价"""
         stock_code = "603466"
@@ -1471,6 +1571,7 @@ class TestTraderCallback(TestBase):
         self.assertTrue(success)
         strategy.position_manager.mark_profit_triggered.assert_not_called()
 
+    @patch.object(config, 'ENABLE_AUTO_OPERATION', True)
     def test_e2_reorder_aborts_when_volume_zero(self):
         """signal_info 中 volume=0 时，_reorder_after_cancel 应放弃挂单"""
         stock_code = "301560"
@@ -1486,6 +1587,7 @@ class TestTraderCallback(TestBase):
 
         mock_executor.sell_stock.assert_not_called()
 
+    @patch.object(config, 'ENABLE_AUTO_OPERATION', True)
     def test_e3_reorder_does_not_track_order_twice(self):
         """sell_stock 负责跟踪新委托，重挂层不得再次写入 pending_orders。"""
         stock_code = "301560"
@@ -1506,6 +1608,7 @@ class TestTraderCallback(TestBase):
         mock_executor.sell_stock.assert_called_once()
         mock_track.assert_not_called()
 
+    @patch.object(config, 'ENABLE_AUTO_OPERATION', True)
     def test_e3b_reorder_string_result_does_not_track_order_twice(self):
         """sell_stock 返回字符串委托号时，重挂层同样不得重复跟踪。"""
         stock_code = "301560"
@@ -1526,6 +1629,7 @@ class TestTraderCallback(TestBase):
         mock_executor.sell_stock.assert_called_once()
         mock_track.assert_not_called()
 
+    @patch.object(config, 'ENABLE_AUTO_OPERATION', True)
     def test_e4_reorder_aborts_when_no_quote(self):
         """无法获取行情时，_reorder_after_cancel 应放弃挂单"""
         stock_code = "301560"
@@ -1803,6 +1907,27 @@ class TestTraderCallback(TestBase):
         self.assertEqual(executor._unknown_order_submissions, {})
         self.assertIn("940572812", executor.order_cache)
         self.assertEqual(executor.order_cache["940572812"]["trade_type"], "SELL")
+
+    @patch.object(config, 'ENABLE_SIMULATION_MODE', False)
+    @patch.object(config, 'ENABLE_ALLOW_BUY', True)
+    @patch.object(config, 'ENABLE_ALLOW_SELL', True)
+    @patch.object(config, 'ENABLE_AUTO_OPERATION', True)
+    def test_reorder_global_off_stops_executor_retries(self):
+        def disable_after_submit(**kwargs):
+            config.ENABLE_AUTO_OPERATION = False
+            return None
+
+        for side in ('buy', 'sell'):
+            with self.subTest(side=side), patch('config.is_trade_time', return_value=True), patch('trading_executor.time.sleep'):
+                config.ENABLE_AUTO_OPERATION = True
+                executor = self._make_orderable_executor()
+                submit = getattr(executor.position_manager.qmt_trader, side)
+                submit.side_effect = disable_after_submit
+                result = getattr(executor, side + '_stock')(
+                    '301560', volume=100, price=44.09, strategy=config.GRID_STRATEGY_NAME,
+                    signal_info={'is_reorder': True})
+                self.assertIsNone(result)
+                submit.assert_called_once()
 
     def test_h2d_push_not_ready_blocks_live_order_submit(self):
         """实盘下单前若交易主推订阅不可用，应拒绝提交委托。"""

@@ -5638,14 +5638,16 @@ class PositionManager:
         return str(left).strip() == str(right).strip()
 
     def _find_pending_order_key_locked(self, stock_code, order_id):
+        if order_id is None or not str(order_id).strip():
+            return None
         stock_code_base = self._base_stock_code(stock_code)
         for key, info in self.pending_orders.items():
             if not isinstance(info, dict):
                 continue
             tracked_id = info.get('order_id')
             tracked_code = self._base_stock_code(info.get('stock_code') or key)
-            if self._same_order_id(tracked_id, order_id) and tracked_code == stock_code_base:
-                return key
+            if stock_code_base and tracked_code != stock_code_base:
+                continue
             if self._same_order_id(tracked_id, order_id):
                 return key
         return None
@@ -5667,16 +5669,6 @@ class PositionManager:
                 pending = self.pending_orders[key]
                 pending['broker_filled_volume'] = max(
                     pending.get('broker_filled_volume', 0), volume)
-
-    def _find_cancel_requested_order_key_locked(self, stock_code):
-        stock_code_base = self._base_stock_code(stock_code)
-        for key, info in self.pending_orders.items():
-            if not isinstance(info, dict):
-                continue
-            tracked_code = self._base_stock_code(info.get('stock_code') or key)
-            if tracked_code == stock_code_base and info.get('status') == 'cancel_requested':
-                return key
-        return None
 
     def _record_trade_after_confirmation(self, order_id, order_info, trade=None):
         """成交确认后补写 trade_records；模拟模式跳过，避免测试/模拟盘误触发实盘流水。"""
@@ -5818,9 +5810,6 @@ class PositionManager:
 
         with self.pending_orders_lock:
             matched_key = self._find_pending_order_key_locked(stock_code_base, order_id)
-            if not matched_key:
-                matched_key = self._find_cancel_requested_order_key_locked(stock_code_base)
-
             if matched_key:
                 pending_entry = self.pending_orders[matched_key]
                 if pending_entry.get('status') == 'reordering':
@@ -6200,6 +6189,12 @@ class PositionManager:
                 )
 
                 if order:
+                    returned_id = self._field_any(order, ['order_id', '订单编号'])
+                    returned_code = self._field_any(order, ['stock_code', 'm_strInstrumentID', '证券代码'])
+                    if ((returned_id is not None and not self._same_order_id(returned_id, original_order_id))
+                            or (returned_code and self._base_stock_code(returned_code) != self._base_stock_code(stock_code))):
+                        logger.warning(f'{stock_code} 查询委托 {original_order_id} 返回的委托身份不符，保留跟踪')
+                        return None
                     status = self._field_any(order, ['order_status', 'm_nOrderStatus', '委托状态'])
                     if status is not None:
                         self._update_pending_order_broker_volume(stock_code, original_order_id, order)
@@ -6323,9 +6318,16 @@ class PositionManager:
                 return price_value if price_value > 0 else None
 
             # 获取最新价格
+            if not config.is_global_monitor_enabled():
+                logger.info(f"[REORDER] {stock_code} 自动操作已关闭，放弃重挂")
+                return
             latest_quote = self.data_manager.get_latest_data(stock_code)
             if not latest_quote:
                 logger.error(f"{stock_code} 无法获取最新价格，放弃重新挂单")
+                return
+            if (latest_quote.get('_tradable') is False or
+                    not self.data_manager.is_quote_tradable(stock_code, latest_quote)):
+                logger.warning(f"[REORDER] {stock_code} 行情不可用于交易，放弃重挂")
                 return
 
             current_price = (
@@ -6405,6 +6407,9 @@ class PositionManager:
             from trading_executor import get_trading_executor
             trading_executor = get_trading_executor()
 
+            if not config.is_global_monitor_enabled():
+                logger.info(f"[REORDER] {stock_code} 提交前自动操作已关闭，放弃重挂")
+                return
             logger.info(f"🔄 {stock_code} 重新挂单: 数量={volume}, 价格={new_price:.2f}")
 
             # 执行卖出
@@ -6414,7 +6419,7 @@ class PositionManager:
                 price=new_price,
                 strategy=f"reorder_{signal_type}",
                 signal_type=signal_type,
-                signal_info=signal_info
+                signal_info={**signal_info, 'is_reorder': True}
             )
 
             if result:

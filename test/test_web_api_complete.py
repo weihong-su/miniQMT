@@ -467,6 +467,50 @@ class TestStaticAndIndex(WebAPITestBase):
 # 2. 系统状态 & 连接检查
 # =====================================================================
 class TestSystemStatus(WebAPITestBase):
+    def test_sse_idle_heartbeats_and_immediate_changes(self):
+        elapsed = 0
+        account = {'available': 1000, 'timestamp': '2026-12-01 10:00:00'}
+        version = {'version': 1, 'changed': False}
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+            self.assertLess(elapsed, 20)
+
+        with patch.object(web_server, 'time') as clock, \
+                patch.object(web_server, 'datetime') as dates, \
+                patch.object(web_server, 'get_account_info_cached', return_value=account), \
+                patch.object(web_server, 'get_position_manager_instance') as manager, \
+                patch.object(config, 'ENABLE_AUTO_OPERATION', False):
+            clock.time.side_effect = clock.monotonic.side_effect = lambda: elapsed
+            clock.sleep.side_effect = advance
+            dates.now.side_effect = lambda: datetime(2026, 12, 1, 10, 0, elapsed)
+            manager.return_value.get_data_version_info.return_value = version
+            stream = self.client.get('/api/sse', buffered=False)
+            try:
+                events = iter(stream.response)
+
+                def receive(second):
+                    payload = json.loads(next(events).decode('utf-8').split('data: ', 1)[1])
+                    self.assertEqual(elapsed, second)
+                    self.assertEqual(payload['timestamp'], f'2026-12-01 10:00:{second:02d}')
+                    return payload
+
+                self.assertTrue(receive(0)['positions_update']['changed'])
+                self.assertFalse(receive(5)['positions_update']['changed'])
+                self.assertFalse(receive(10)['positions_update']['changed'])
+                account['available'] = 900
+                self.assertEqual(receive(11)['account_info']['available'], 900)
+                config.ENABLE_AUTO_OPERATION = True
+                self.assertTrue(receive(12)['monitoring']['isMonitoring'])
+                for second, number in [(13, 2), (14, 1)]:
+                    version['version'] = number
+                    self.assertEqual(receive(second)['positions_update'],
+                                     {'version': number, 'changed': True})
+                self.assertFalse(receive(19)['positions_update']['changed'])
+            finally:
+                stream.close()
+
     def test_asset_valuation_is_identical_in_http_and_sse(self):
         """状态轮询与 SSE 传递同一诊断，柜台原值始终保留。"""
         valuation = {'status': 'explained', 'quote_market_value': 62134,
