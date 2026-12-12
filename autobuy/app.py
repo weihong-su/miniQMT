@@ -53,7 +53,7 @@ class AutoBuyApp:
         self.client = runtime.client if runtime else WebClient(cfg)
 
         self.sector = None
-        if getattr(cfg, "strategy", "candidate_pool") == "sector_pullback":
+        if getattr(cfg, "strategy", "candidate_pool") in ("sector_pullback", "chan_f6b"):
             from .sector.runner import SectorAutoBuy
             self.sector = SectorAutoBuy(cfg, self.store, self.client,
                                         cfg=runtime.sector_cfg if runtime else None, runtime=runtime)
@@ -126,7 +126,7 @@ class AutoBuyApp:
     def _run_candidate_once(self, trigger: str) -> None:
         if getattr(self, "sector", None) is not None:
             status = self.sector.run(trigger)
-            logger.info("尾盘执行状态=%s", status["status"])
+            logger.info("%s执行状态=%s", status.get("strategy_label", "尾盘"), status["status"])
             self._write_status(status)
             return
         run_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -297,7 +297,7 @@ class AutoBuyApp:
         if getattr(self, "sector", None) is not None:
             status = self.sector.tick()
             if status is not None:
-                logger.info("尾盘执行状态=%s", status["status"])
+                logger.info("%s执行状态=%s", status.get("strategy_label", "尾盘"), status["status"])
                 self._write_status(status)
             return
         now = datetime.now()
@@ -379,14 +379,16 @@ class AutoBuyApp:
             pass
 
 
-def _log_startup_banner(cfg) -> None:
+def _log_startup_banner(cfg, sector_cfg=None) -> None:
     """记录本次启动的生效配置，复盘时不必再从 cfg 文件反推当时参数。"""
     logger.info(
         f"进程 PID={os.getpid()} 运行方式="
         f"{'模拟(不下单)' if cfg.simulation_mode else '实盘(会真实下单)'}"
     )
-    if getattr(cfg, "strategy", "candidate_pool") == "sector_pullback":
-        logger.info("策略=尾盘板块共振 调度=%s 模拟=%s", cfg.daily_times, cfg.simulation_mode)
+    if getattr(cfg, "strategy", "candidate_pool") in ("sector_pullback", "chan_f6b"):
+        from .sector.chan import strategy_label
+        from .sector.config import AppConfig
+        logger.info("策略=%s 调度=%s 模拟=%s", strategy_label(sector_cfg or AppConfig()), cfg.daily_times, cfg.simulation_mode)
         return
     logger.info(
         f"候选池: {cfg.db_path} 表={','.join(cfg.tables)} "
@@ -431,8 +433,10 @@ def main() -> int:
         "--simulate", action="store_true",
         help="模拟运行: 不发送真实买入请求，其余逻辑照常(覆盖配置 risk.simulation_mode)",
     )
-    parser.add_argument("--strategy", choices=("candidate_pool", "sector_pullback"),
-                        default=config.AUTOBUY_STRATEGY, help="候选池或尾盘板块共振策略")
+    parser.add_argument("--strategy", choices=("candidate_pool", "sector_pullback", "chan_f6b"),
+                        default=config.AUTOBUY_STRATEGY, help="无人值守任务：候选池 / 尾盘共振 / 缠论")
+    parser.add_argument("--selection", choices=("ma20_pullback", "chan_f6b", "both"),
+                        help="尾盘选股：板块共振 / 缠论 / 联合；不改变恢复配置")
     parser.add_argument("--prewarm", action="store_true", help="预热尾盘策略前复权历史缓存")
     parser.add_argument("--console", action="store_true", help="独立窗口显示实时信息，退出后保留结果")
     parser.add_argument("--resume-profile", action="store_true", help="按已保存的账号与模式恢复常驻服务")
@@ -459,15 +463,20 @@ def main() -> int:
             credentials.read(saved.get("config_path") or args.config, encoding="utf-8")
             cfg.api_token = credentials.get("web", "api_token", fallback="").strip() or os.environ.get("QMT_API_TOKEN", "")
             cfg.validate()
-            if cfg.strategy == "sector_pullback":
+            if cfg.strategy in ("sector_pullback", "chan_f6b"):
                 from .sector.config import AppConfig
                 sector_cfg = AppConfig(saved["sector_settings"])
         else:
             cfg = load_config(args.config)
-            cfg.strategy = "sector_pullback" if args.prewarm else args.strategy
-            if cfg.strategy == "sector_pullback":
+            cfg.strategy = args.strategy if args.strategy == "chan_f6b" else ("sector_pullback" if args.prewarm else args.strategy)
+            if cfg.strategy in ("sector_pullback", "chan_f6b"):
                 from .sector.config import AppConfig
                 sector_cfg = AppConfig()
+                if cfg.strategy == "chan_f6b" and args.selection not in (None, "chan_f6b"):
+                    raise ValueError("缠论任务固定使用缠论；联合选股请使用尾盘任务")
+                if cfg.strategy == "chan_f6b" or args.selection:
+                    sector_cfg.scan.strategy_mode = "chan_f6b" if cfg.strategy == "chan_f6b" else args.selection
+                    sector_cfg.validate()
                 cfg.simulation_mode = sector_cfg.autobuy.simulation_mode
                 cfg.mode = "daily"
                 cfg.daily_times = [tuple(map(int, s.split(":"))) for s in sector_cfg.schedule.daily_times]
@@ -481,12 +490,14 @@ def main() -> int:
     active_sector = sector_cfg
     if args.console and os.name == "nt":
         import ctypes
-        label = "缓存预热" if args.prewarm else "尾盘自动买入" if cfg.strategy == "sector_pullback" else "自动买入"
+        from .sector.chan import strategy_label
+        label = ((strategy_label(active_sector) + ("缓存预热" if args.prewarm else "自动买入"))
+                 if active_sector is not None else "自动买入")
         ctypes.windll.kernel32.SetConsoleTitleW("miniQMT " + label + (" · 模拟" if cfg.simulation_mode else " · 实盘"))
     try:
         with AutoBuyRuntime(cfg, active_sector, manual=args.once or args.prewarm,
                             recovering=args.resume_profile) as runtime:
-            _log_startup_banner(cfg)
+            _log_startup_banner(cfg, active_sector)
             logger.info("独立服务运行中；按 Ctrl+C 或控制台停止入口安全退出。行情进度与心跳持续显示。")
             if not args.resume_profile and not args.once and not args.prewarm:
                 from .locking import write_json

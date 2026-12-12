@@ -152,7 +152,7 @@ class TestUnattendedRuntime(unittest.TestCase):
             FileLock(self.root / "data" / ".autobuy.lock").acquire()
 
     def test_profile_never_saves_api_token(self):
-        profile = (self.root / "data" / ".autobuy_profile.json").read_text()
+        profile = (self.root / "data" / ".autobuy_profile.json").read_text(encoding="utf-8")
         self.assertNotIn("unit-secret-do-not-save", profile)
         self.assertNotIn("api_token", read_json(self.runtime.profile_path)["config"])
 
@@ -206,6 +206,23 @@ class TestUnattendedRuntime(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             self.runtime.worker("scan", timeout=0.3)
         self.assertLess(time.monotonic() - started, 6)
+        self.assertIsNone(self.runtime._process)
+
+    def test_worker_cleanup_retries_transient_windows_file_lock(self):
+        real_cleanup = __import__("shutil").rmtree
+        attempts = []
+        def cleanup(path, *args, **kwargs):
+            attempts.append(path)
+            if len(attempts) == 1:
+                raise PermissionError("临时共享占用")
+            return real_cleanup(path, *args, **kwargs)
+        command = ("import sys,json,pickle; r=json.load(open(sys.argv[1],encoding='utf-8')); "
+                   "pickle.dump({'ok':True},open(r['result'],'wb'))")
+        self.runtime.worker_command = [sys.executable, "-c", command]
+        with patch("autobuy.runtime.shutil.rmtree", side_effect=cleanup):
+            result = self.runtime.worker("scan", timeout=5)
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(attempts), 2)
         self.assertIsNone(self.runtime._process)
 
     def test_worker_has_no_buy_token(self):

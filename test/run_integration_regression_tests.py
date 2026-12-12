@@ -272,6 +272,21 @@ def prepare_test_environment(clean_db: bool = True, backup_db: bool = True, verb
     return results
 
 
+def suite_test_ids(suite):
+    """记录真实用例身份，执行次数与唯一用例分开报告。"""
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from suite_test_ids(item)
+        else:
+            yield item.id()
+
+
+def regression_succeeded(results):
+    return (sum(row["total_tests"] for row in results) > 0 and
+            all(not any(row[key] for key in ("failed", "errors", "skipped", "failed_to_load"))
+                for row in results))
+
+
 def discover_tests(test_modules: List[str], verbose: bool = False) -> Tuple[unittest.TestSuite, Dict]:
     """
     发现并加载测试
@@ -290,13 +305,17 @@ def discover_tests(test_modules: List[str], verbose: bool = False) -> Tuple[unit
         'total_modules': len(test_modules),
         'loaded_modules': 0,
         'failed_modules': [],
-        'total_tests': 0
+        'total_tests': 0,
+        'test_ids': [],
+        'module_names': []
     }
 
     for module_name in test_modules:
         try:
             module = __import__(module_name, fromlist=[''])
             module_suite = loader.loadTestsFromModule(module)
+            stats['test_ids'].extend(suite_test_ids(module_suite))
+            stats['module_names'].append(module_name)
             suite.addTests(module_suite)
             stats['loaded_modules'] += 1
             stats['total_tests'] += module_suite.countTestCases()
@@ -371,6 +390,8 @@ def run_test_group(group_name: str, group_info: dict, config: dict, verbose: boo
         'duration_seconds': duration,
         'success_rate': success_rate,
         'load_failures': load_stats['failed_modules'],
+        'test_ids': load_stats['test_ids'],
+        'module_names': load_stats['module_names'],
         'failure_details': [
             {
                 'test': str(test),
@@ -420,6 +441,11 @@ def generate_json_report(results: List[dict], config: dict, output_path: str):
         'summary': {
             'total_groups': total_groups,
             'total_modules': total_modules,
+            'unique_modules': len({name for row in results for name in row.get('module_names', [])}),
+            'unique_tests': len({name for row in results for name in row.get('test_ids', [])}),
+            'failed_to_load': sum(row['failed_to_load'] for row in results),
+            'all_passed': regression_succeeded(results),
+            'counting': '完整分组执行次数（含跨组与 fast 重复）；同时报告唯一模块与用例',
             'total_tests': total_tests,
             'passed': total_passed,
             'failed': total_failed,
@@ -651,7 +677,9 @@ def main():
     total_passed = sum(r['passed'] for r in results)
     total_failed = sum(r['failed'] for r in results)
     total_errors = sum(r['errors'] for r in results)
-    overall_success = total_failed == 0 and total_errors == 0
+    total_skipped = sum(r['skipped'] for r in results)
+    total_load_failures = sum(r['failed_to_load'] for r in results)
+    overall_success = regression_succeeded(results)
 
     print(f"\n{Colors.HEADER}{'='*80}{Colors.ENDC}")
     print(f"{Colors.HEADER}最终总结{Colors.ENDC}")
@@ -661,6 +689,7 @@ def main():
     print(f"{Colors.OKGREEN}通过: {total_passed}{Colors.ENDC}")
     print(f"{Colors.FAIL}失败: {total_failed}{Colors.ENDC}")
     print(f"{Colors.FAIL}错误: {total_errors}{Colors.ENDC}")
+    print(f"跳过: {total_skipped}，模块加载失败: {total_load_failures}")
     print(f"完成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 
     if overall_success:

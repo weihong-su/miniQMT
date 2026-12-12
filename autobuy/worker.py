@@ -113,21 +113,29 @@ def main():
         else:
             from .sector.config import AppConfig
             from .sector.provider import MootdxProvider
-            from .sector.scanner import MarketPullbackScanner
+            from .sector.chan import create_scanner, scanner_configs, ChanProvider, strategy_label
             cfg = AppConfig(request["settings"])
-            provider = MootdxProvider(cfg)
+            provider = None
             def progress(phase, completed, total):
                 atomic_json(request["progress"], {
                     "phase": phase, "completed": completed, "total": total,
                     "updated_at": datetime.now().isoformat()})
-            provider.progress = progress
             if kind == "prewarm":
-                result = provider.prewarm_history_cache(now_dt=now)
+                parts = {}
+                for selected in scanner_configs(cfg):
+                    provider = ChanProvider(selected) if selected.scan.strategy_mode == "chan_f6b" else MootdxProvider(selected)
+                    provider.progress = progress
+                    parts[strategy_label(selected)] = provider.prewarm_history_cache(now_dt=now)
+                    provider.close()
+                    provider = None
+                result = next(iter(parts.values())) if len(parts) == 1 else {"parts": parts}
             else:
-                scanner = MarketPullbackScanner(cfg, provider=provider)
-                result = scanner.run_scan(now_dt=now, is_live_intraday=True)
-            provider.close()
-            provider = None
+                provider = create_scanner(cfg)
+                for scanner in getattr(provider, "scanners", [provider]):
+                    scanner.provider.progress = progress
+                result = provider.run_scan(now_dt=now, is_live_intraday=True)
+                provider.close()
+                provider = None
         target = Path(request["result"])
         temporary = target.with_name(target.name + ".tmp")
         with temporary.open("wb") as stream:

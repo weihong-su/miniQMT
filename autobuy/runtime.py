@@ -16,7 +16,7 @@ import time
 import config
 import trade_calendar
 from .locking import FileLock, process_token, read_json, write_json
-from .config import PHASE_LABELS, STATUS_LABELS, TASK_LABELS, DEPENDENCY_MESSAGES
+from .config import PHASE_LABELS, STATUS_LABELS, TASK_LABELS, DEPENDENCY_MESSAGES, canonical_source
 
 logger = logging.getLogger("autobuy.runtime")
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,6 +40,8 @@ def cache_signature(cfg):
     keys = ("kline_count", "allow_main_board", "allow_chinext", "allow_star", "allow_bse", "sector_universe")
     values = {key: scan[key] for key in keys}
     values.update(volume_multiplier=config.SECTOR_AUTOBUY_VOLUME_MULTIPLIER, adjustment="qfq")
+    if cfg.scan.strategy_mode == "chan_f6b":
+        values["chan_f6b"] = vars(cfg.chan_f6b).copy()
     return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
 
@@ -57,6 +59,9 @@ class AutoBuyRuntime:
         self.profile_path = self.data_dir / ".autobuy_profile.json"
         self.prewarm_path = self.data_dir / ".autobuy_prewarm.json"
         self.cfg, self.sector_cfg = cfg, sector_cfg
+        from .sector.chan import strategy_label
+        self.strategy_label = strategy_label(sector_cfg) if sector_cfg is not None else "候选池"
+        self.selection_mode = sector_cfg.scan.strategy_mode if sector_cfg is not None else "candidate_pool"
         self.clock = clock or datetime.now
         self.manual = manual
         self.recovering = recovering
@@ -76,10 +81,10 @@ class AutoBuyRuntime:
         self._last_reconcile = 0.0
         self._next_interval = self.clock() + timedelta(minutes=cfg.interval_minutes)
         self.identity = hashlib.sha256(
-            (cfg.base_url + "|" + cfg.strategy + "|" + str(cfg.simulation_mode)).encode()).hexdigest()[:16]
+            (cfg.base_url + "|" + canonical_source(cfg.strategy) + "|" + str(cfg.simulation_mode)).encode()).hexdigest()[:16]
         previous = read_json(self.profile_path)
         same = (previous.get("base_url") == cfg.base_url
-                and previous.get("strategy") == cfg.strategy
+                and canonical_source(previous.get("strategy")) == canonical_source(cfg.strategy)
                 and previous.get("simulation_mode") == cfg.simulation_mode)
         self.account = previous.get("account", "") if same else ""
         expected = os.environ.get("QMT_ACCOUNT_ID", "").strip()
@@ -89,7 +94,8 @@ class AutoBuyRuntime:
             self.account = expected
         self.state = {"pid": os.getpid(), "process_token": process_token(os.getpid()),
                       "control_protocol": 1, "manual": self.manual, "base_url": cfg.base_url,
-                      "strategy": cfg.strategy,
+                      "strategy": cfg.strategy, "strategy_label": self.strategy_label,
+                      "selection_mode": self.selection_mode,
                       "simulation_mode": cfg.simulation_mode, "account": self.account,
                       "phase": "starting", "status": "starting", "last_run": None,
                       "bought": [], "submitted": [], "simulated": [], "confirmed": [],
@@ -138,8 +144,7 @@ class AutoBuyRuntime:
                    "config": values, "config_path": getattr(self.cfg, "config_path", ""),
                    "updated_at": self.clock().isoformat()}
         if self.sector_cfg is not None:
-            profile["sector_settings"] = {key: vars(getattr(self.sector_cfg, key)).copy()
-                                          for key in ("schedule", "scan", "selection", "autobuy")}
+            profile["sector_settings"] = self.sector_cfg.as_dict()
         fingerprint = {"config": profile["config"], "sector_settings": profile.get("sector_settings")}
         profile["config_version"] = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()[:12]
         write_json(self.profile_path, profile)
@@ -170,7 +175,7 @@ class AutoBuyRuntime:
     def log_progress(self, progress):
         labels = {"universe": "股票列表", "stocks": "个股补采", "sectors": "板块日线",
                   "benchmarks": "指数行情", "quotes": "实时行情", "analysis": "公式分析",
-                  "mappings": "行业映射", "candidate_scan": "候选池检查"}
+                  "mappings": "行业映射", "candidate_scan": "候选池检查", "chan": "缠论计算"}
         stamp = (progress.get("phase"), progress.get("completed"), progress.get("total"))
         now = time.monotonic()
         with self._lock:
@@ -207,8 +212,8 @@ class AutoBuyRuntime:
             dependency = self.state.get("dependency")
             issue = DEPENDENCY_MESSAGES.get(dependency, dependency)
             level = logging.INFO if dependency in ("ready", "manual", "unverified") else logging.WARNING
-            logger.log(level, "服务等待: 下次=%s；缓存=%s %s；接口=%s",
-                       self.state.get("next_task", "计算中"), cache.get("asof", "未准备"),
+            logger.log(level, "%s服务等待: 下次=%s；缓存=%s %s；接口=%s",
+                       self.strategy_label, self.state.get("next_task", "计算中"), cache.get("asof", "未准备"),
                        "就绪" if cache.get("ready") else "未就绪",
                        "正常" if dependency == "ready" else issue)
         return True
@@ -353,8 +358,7 @@ class AutoBuyRuntime:
                 payload["excluded"] = sorted(excluded)
                 payload["market_db"] = str(self.data_dir / "autobuy_market.db")
             if self.sector_cfg is not None:
-                payload["settings"] = {key: vars(getattr(self.sector_cfg, key)).copy()
-                                       for key in ("schedule", "scan", "selection", "autobuy")}
+                payload["settings"] = self.sector_cfg.as_dict()
             write_json(directory / "request.json", payload)
             env = {key: value for key, value in os.environ.items()
                    if not any(word in key.upper() for word in ("TOKEN", "PASSWORD", "SECRET", "CREDENTIAL"))}
@@ -362,7 +366,7 @@ class AutoBuyRuntime:
             if kind in ("calendar", "candidate_scan") and config.TUSHARE_TOKEN:
                 env["TUSHARE_TOKEN"] = config.TUSHARE_TOKEN
             env.update(ENABLE_XTQUANT_MANAGER="false", ENABLE_QMT_IPC_FALLBACK="false", ENABLE_QMT_RPC_FALLBACK="false")
-            env.update(MINIQMT_DISABLE_DOTENV="1", ENABLE_SIMULATION_MODE="true",
+            env.update(MINIQMT_DISABLE_DOTENV="1", ENABLE_SIMULATION_MODE="true", PYTHONUTF8="1",
                        MINIQMT_LOG_FILE=str(directory / "core.log"),
                        MINIQMT_AUTOBUY_LOG_PATH=str(directory / "worker.log"))
             command = (list(self.worker_command) + [str(directory / "request.json")] if self.worker_command else [
@@ -417,12 +421,18 @@ class AutoBuyRuntime:
             self.publish(worker_pid=None, worker_token=None, deadline_at=None)
             # 临时目录由本调用创建，删除前验证解析路径仍属于系统临时目录。
             directory.resolve().relative_to(Path(tempfile.gettempdir()).resolve())
-            shutil.rmtree(str(directory))
+            for delay in (*config.AUTOBUY_ATOMIC_RETRY_SECONDS, None):
+                try:
+                    shutil.rmtree(str(directory))
+                    break
+                except PermissionError:
+                    if delay is None:
+                        logger.warning("工作目录仍被短暂占用，保留原任务结果并等待系统释放: %s", directory)
+                        break
+                    time.sleep(delay)
 
-    def cache_ready(self, now=None):
-        if self.sector_cfg is None:
-            return True
-        path = Path(self.sector_cfg.scan.history_cache_path)
+    def _cache_state(self, cfg, now):
+        path = Path(cfg.scan.history_cache_path)
         meta = read_json(str(path) + ".meta.json")
         meta = meta if isinstance(meta, dict) else {}
         expected = completed_day(now or self.clock())
@@ -431,7 +441,7 @@ class AutoBuyRuntime:
             reason = "尚无完整缓存，等待预热；已有检查点可继续"
         elif (meta.get("schema_version") != config.AUTOBUY_CACHE_SCHEMA_VERSION
               or meta.get("volume_unit") != "shares"
-              or meta.get("data_signature") != self.data_signature()):
+              or meta.get("data_signature") != cache_signature(cfg)):
             reason = "缓存版本或参数口径不一致，需要重新预热"
         elif not meta.get("ready"):
             reason = "检查点尚未补齐"
@@ -443,9 +453,24 @@ class AutoBuyRuntime:
                 reason = "校验通过" if valid else "缓存校验失败，等待重新预热"
             except OSError:
                 reason = "缓存文件暂不可读"
+        return dict(meta, ready=valid, reason=reason, expected_asof=expected)
+
+    def cache_ready(self, now=None):
+        if self.sector_cfg is None:
+            return True
+        from .sector.chan import scanner_configs, strategy_label
+        parts = {strategy_label(cfg): self._cache_state(cfg, now)
+                 for cfg in scanner_configs(self.sector_cfg)}
+        selected = list(parts.values())
+        cache = dict(selected[0])
+        if len(selected) > 1:
+            cache.update(parts=parts, ready=all(part["ready"] for part in selected),
+                reason="；".join(name + ": " + part["reason"] for name, part in parts.items()),
+                ready_stocks=sum(part.get("ready_stocks",0) for part in selected),
+                eligible=sum(part.get("eligible",0) for part in selected))
         with self._lock:
-            self.state["cache"] = dict(meta, ready=valid, reason=reason, expected_asof=expected)
-        return valid
+            self.state["cache"] = cache
+        return cache["ready"]
 
     def data_signature(self):
         return cache_signature(self.sector_cfg)
@@ -475,6 +500,8 @@ class AutoBuyRuntime:
     def log_task_result(self, kind, result, next_retry):
         status = result.get("status", "completed")
         label = TASK_LABELS.get(kind, kind)
+        if self.sector_cfg is not None and self.sector_cfg.scan.strategy_mode != "ma20_pullback":
+            label = self.strategy_label + label
         if status not in ("completed", "market_gate_blocked"):
             action = ("将在 " + next_retry[11:19] + " 重试") if next_retry else "本轮不再重试"
             reason = result.get("error") or STATUS_LABELS.get(status, status)
@@ -482,6 +509,7 @@ class AutoBuyRuntime:
             logger.log(level, "%s结束: %s；%s", label, reason, action)
             return
         if kind == "buy":
+            label = self.strategy_label
             gate = result.get("market_gate") or {}
             gate_text = "通过" if gate.get("passed") is True else "未通过" if gate.get("passed") is False else "未提供"
             reasons = {"invalid_market_data": "缺乏有效当日行情，本轮不买入",
@@ -489,8 +517,8 @@ class AutoBuyRuntime:
                        "no_formula_match": "无股票命中公式", "selection_filtered": "候选经持仓/行业/范围等规则过滤",
                        "market_gate_blocked": "大盘门禁未通过", "no_executable_selection": "入选股在提交前被保护规则拦截"}
             reason = reasons.get(result.get("empty_reason"), "已有入选结果" if result.get("bought") else "无可执行标的")
-            logger.info("选股结束: 扫描=%s；公式候选=%s；入选=%s；大盘=%s；%s=%s；原因=%s；耗时=%ss",
-                        result.get("checked", 0), result.get("candidates", 0), result.get("passed", 0),
+            logger.info("%s选股结束: 扫描=%s；公式候选=%s；入选=%s；大盘=%s；%s=%s；原因=%s；耗时=%ss",
+                        label, result.get("checked", 0), result.get("candidates", 0), result.get("passed", 0),
                         gate_text, "模拟选中" if self.cfg.simulation_mode else "委托提交",
                         result.get("bought", []), reason, result.get("elapsed_seconds", 0))
             analysis = (result.get("provider_stats") or {}).get("analysis", {})
@@ -501,8 +529,8 @@ class AutoBuyRuntime:
         elif kind == "prewarm":
             cache = self.state.get("cache", {})
             stats = result.get("prewarm") or {}
-            logger.info("预热完成: 日期=%s；就绪=%s/%s；历史不足=%s；缺失=%s；缓存复用=%s，补采=%s",
-                        cache.get("asof", "未提供"), cache.get("ready_stocks", 0), cache.get("eligible", 0),
+            logger.info("%s预热完成: 日期=%s；就绪=%s/%s；历史不足=%s；缺失=%s；缓存复用=%s，补采=%s",
+                        self.strategy_label, cache.get("asof", "未提供"), cache.get("ready_stocks", 0), cache.get("eligible", 0),
                         cache.get("insufficient_history", 0), cache.get("missing_stocks", 0),
                         stats.get("cache_hits", 0), stats.get("network_fetches", 0))
             if cache.get("missing_stocks", 0):
@@ -562,7 +590,7 @@ class AutoBuyRuntime:
                 self.finish_buy({"status": "cache_not_ready"})
                 return None
             self.client.automatic_context = dict(self._context, account=self.account,
-                source=self.cfg.strategy, simulation=self.cfg.simulation_mode,
+                source=canonical_source(self.cfg.strategy), simulation=self.cfg.simulation_mode,
                 dedup_by_position=self.cfg.dedup_by_position)
             self.publish(phase="scanning", dependency="ready")
             return state

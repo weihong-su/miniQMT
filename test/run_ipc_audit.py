@@ -33,11 +33,13 @@ TARGETS = (
     "qmt-trader/QMT_trade_executor.py", "xtquant_manager/ipc_account.py",
     "xtquant_manager/request_store.py", "xtquant_manager/client.py",
     "xtquant_manager/manager.py", "xtquant_manager/server.py",
+    "autobuy/sector/chan.py", "autobuy/runtime.py", "autobuy/worker.py",
+    "autobuy/sector/config.py", "autobuy/sector/selector.py",
 )
 
 
 def child(module, output, root):
-    """只记录 IPC 核心文件；其他文件与依赖不启用逐行跟踪。"""
+    """只记录目标核心文件；其他文件与依赖不启用逐行跟踪。"""
     import socket
     import ipaddress
     original_connect = socket.socket.connect
@@ -52,6 +54,20 @@ def child(module, output, root):
                 raise RuntimeError("专项测试禁止访问外部网络")
         return original_connect(sock, address)
     socket.socket.connect = local_connect
+    if module == "__all_with_fast__":
+        import runpy
+        sys.argv = [str(root / "test" / "run_integration_regression_tests.py"),
+                    "--all-with-fast", "--skip-env-prep"]
+        try:
+            runpy.run_path(sys.argv[0], run_name="__main__")
+        finally:
+            report_path = root / "test" / "integration_test_report.json"
+            if report_path.exists():
+                shutil.copy2(report_path, output / "grouped_report.json")
+            markdown_path = root / "test" / "integration_test_report.md"
+            if markdown_path.exists():
+                shutil.copy2(markdown_path, output / "grouped_report.md")
+        return 0
     hits = {}
     paths = {str(root / name): name for name in TARGETS}
     def lines(frame, event, arg):
@@ -93,7 +109,7 @@ def snapshot(source, destination):
                                  "node_modules", "dist"} for part in relative.parts) or
                     path.name in {"account_config.json", "xtquant_manager_config.json",
                                   "stock_pool.json"} or
-                    "report" in path.stem or "comprehensive_report" in path.stem):
+                    ("report" in path.stem and path.suffix != ".py")):
                 continue
             target = destination / relative
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -121,6 +137,8 @@ def main():
     parser.add_argument("--child")
     parser.add_argument("--modules", nargs="*")
     parser.add_argument("--all-regression", action="store_true", help="展开现有全部回归分组，去重逐模块执行")
+    parser.add_argument("--grouped-regression", action="store_true",
+                        help="隔离副本运行原回归器 --all-with-fast，保留跨组重复次数")
     args = parser.parse_args()
     source = Path(__file__).resolve().parents[1]
     output = args.output.resolve()
@@ -136,6 +154,8 @@ def main():
         configured = [name.removeprefix("test.").replace(".", "/")
                       for group in groups.values() for name in group["modules"]]
         modules = list(dict.fromkeys(modules + configured))
+    if args.grouped_regression:
+        modules = ["__all_with_fast__"]
     run = {"python": sys.version, "executable": sys.executable,
            "started_at": time.strftime("%Y-%m-%d %H:%M:%S%z"), "modules": []}
     with tempfile.TemporaryDirectory(prefix="miniqmt_ipc_audit_") as temporary:
@@ -155,7 +175,7 @@ def main():
                        "--child", module, "--output", str(output)]
             try:
                 process = subprocess.run(command, cwd=str(root), env=environment,
-                                         capture_output=True, timeout=300)
+                                         capture_output=True, timeout=7200 if args.grouped_regression else 300)
                 log = process.stdout + process.stderr
                 status = process.returncode
             except subprocess.TimeoutExpired as exc:
@@ -170,6 +190,14 @@ def main():
                 suites = ET.parse(xml).getroot()
                 row.update({name: sum(int(s.get(name, 0)) for s in suites.iter("testsuite"))
                             for name in ("tests", "failures", "errors", "skipped")})
+            if module == "__all_with_fast__" and (output / "grouped_report.json").exists():
+                grouped = json.loads((output / "grouped_report.json").read_text(encoding="utf-8"))
+                run["grouped_summary"] = grouped["summary"]
+                row.update(tests=grouped["summary"]["total_tests"],
+                           failures=grouped["summary"]["failed"], errors=grouped["summary"]["errors"],
+                           skipped=grouped["summary"]["skipped"])
+                if not grouped["summary"].get("all_passed"):
+                    row["returncode"] = row["returncode"] or 1
             run["modules"].append(row)
             print(json.dumps(row, ensure_ascii=False), flush=True)
         coverage = {}

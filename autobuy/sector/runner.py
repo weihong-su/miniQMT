@@ -8,8 +8,8 @@ import trade_calendar
 from ..config import get_autobuy_logger
 from ..pool import normalize_code
 from .config import AppConfig, find_slot
-from .scanner import MarketPullbackScanner
 from .selector import select_top_n_candidates
+from .chan import create_scanner, strategy_label
 
 logger = get_autobuy_logger("autobuy.sector")
 
@@ -17,6 +17,9 @@ logger = get_autobuy_logger("autobuy.sector")
 class SectorAutoBuy:
     def __init__(self, web_cfg, store, client, cfg=None, scanner=None, clock=None, runtime=None):
         self.cfg = cfg or AppConfig()
+        if getattr(web_cfg, "strategy", None) == "chan_f6b" and self.cfg.scan.strategy_mode != "chan_f6b":
+            self.cfg = AppConfig(self.cfg.as_dict())
+            self.cfg.scan.strategy_mode = "chan_f6b"
         self.simulation = bool(web_cfg.simulation_mode or self.cfg.autobuy.simulation_mode)
         self.store, self.client = store, client
         self.scanner = scanner
@@ -38,7 +41,8 @@ class SectorAutoBuy:
         now = self.clock()
         day = now.strftime("%Y-%m-%d")
         slot = find_slot(now, self.cfg)
-        summary = {"strategy": "sector_pullback", "last_run": now.isoformat(),
+        summary = {"strategy": "sector_pullback", "strategy_label": strategy_label(self.cfg),
+                   "selection_mode": self.cfg.scan.strategy_mode, "last_run": now.isoformat(),
                    "trigger": trigger, "simulation_mode": self.simulation,
                    "candidates": 0, "checked": 0, "passed": 0, "bought": [],
                    "selected_stocks": [], "status": "skipped_off_hours"}
@@ -63,7 +67,7 @@ class SectorAutoBuy:
         if not self.store.claim_sector_run(account, day, slot, self.simulation, retry=self.runtime is not None):
             summary["status"] = "duplicate_slot"
             return summary
-        scanner = self.scanner or MarketPullbackScanner(self.cfg)
+        scanner = self.scanner or (create_scanner(self.cfg) if self.runtime is None else None)
         try:
             if self.runtime is not None:
                 report = self.runtime.worker("scan", now=now, timeout=self.runtime.scan_budget())
@@ -149,14 +153,14 @@ class SectorAutoBuy:
                 summary["empty_reason"] = "no_executable_selection"
             return summary
         except Exception as exc:
-            logger.exception("尾盘扫描或买入失败: %s", exc)
+            logger.exception("%s扫描或买入失败: %s", strategy_label(self.cfg), exc)
             summary["status"], summary["error"] = "failed", str(exc)
             return summary
         finally:
             self.store.finish_sector_run(account, day, slot, self.simulation, summary)
-            if self.scanner is None:
+            if self.scanner is None and scanner is not None:
                 scanner.close()
             if self.runtime is None:
-                logger.info("尾盘结果: 状态=%s 入选=%s 结果列表=%s 模拟=%s 原因=%s",
-                            summary["status"], summary["passed"], summary["bought"], self.simulation,
+                logger.info("%s结果: 状态=%s 入选=%s 结果列表=%s 模拟=%s 原因=%s",
+                            strategy_label(self.cfg), summary["status"], summary["passed"], summary["bought"], self.simulation,
                             summary.get("empty_reason", "已有入选结果" if summary["bought"] else summary["status"]))

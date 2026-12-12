@@ -289,7 +289,7 @@ def request_prewarm(root):
     """只提交行情请求，当前服务在安全时段串行处理。"""
     root = Path(root)
     state = read_json(root / "data" / ".autobuy_status.json")
-    if (not owned_process(state) or state.get("strategy") != "sector_pullback"
+    if (not owned_process(state) or state.get("strategy") not in ("sector_pullback", "chan_f6b")
             or state.get("manual") or state.get("control_protocol") != 1
             or state.get("phase") in ("stopped", "failed")
             or read_json(root / "data" / ".autobuy_control.json").get("desired_running") is False):

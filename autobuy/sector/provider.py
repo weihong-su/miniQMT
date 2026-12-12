@@ -596,7 +596,7 @@ class MootdxProvider:
 
         for code in target_codes:
             cached = self._history_cache.get(code)
-            if live_active and cached is not None and len(cached) >= 64:
+            if live_active and cached is not None and len(cached) >= self.cfg.scan.minimum_cache_bars - 1:
                 q = quotes_map[code]
                 cache_last_date = str(cached["date"].iloc[-1])
                 cache_last_close = float(cached["close"].iloc[-1])
@@ -614,7 +614,7 @@ class MootdxProvider:
                     result_dfs[code] = stitched
                     stats["cache_hits"] += 1
                     continue
-            elif (not live_active) and cached is not None and len(cached) >= 65:
+            elif (not is_live_intraday) and cached is not None and len(cached) >= self.cfg.scan.minimum_cache_bars:
                 cache_last_date = str(cached["date"].iloc[-1])
                 if cache_last_date == expected_date:
                     result_dfs[code] = cached
@@ -675,10 +675,10 @@ class MootdxProvider:
                 if code not in active and (frame.empty or str(frame["date"].iloc[-1]) < cutoff):
                     del self._history_cache[code]
             ready = sum(1 for code in all_codes if code in self._history_cache
-                        and len(self._history_cache[code]) >= 65
+                        and len(self._history_cache[code]) >= self.cfg.scan.minimum_cache_bars
                         and str(self._history_cache[code]["date"].iloc[-1]) == expected_date)
             insufficient = sum(1 for code in all_codes if code in self._history_cache
-                               and len(self._history_cache[code]) < 65)
+                               and len(self._history_cache[code]) < self.cfg.scan.minimum_cache_bars)
             coverage = ready / max(1, len(all_codes) - insufficient)
             self._cache_context = {"asof": expected_date, "eligible": len(all_codes),
                 "ready_stocks": ready, "insufficient_history": insufficient,

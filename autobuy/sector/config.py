@@ -19,16 +19,45 @@ def find_slot(now, cfg=None):
 
 class AppConfig:
     def __init__(self, settings=None):
-        raw = config.get_sector_autobuy_config() if settings is None else deepcopy(settings)
+        raw = config.get_sector_autobuy_config() if settings is None else deepcopy(config.SECTOR_AUTOBUY_CONFIG)
+        if settings is not None:
+            for key, values in settings.items():
+                raw.setdefault(key, {}).update(deepcopy(values))
         for key, values in raw.items():
             setattr(self, key, SimpleNamespace(**values))
         self.data_dir = os.path.join(os.path.dirname(os.path.dirname(
             os.path.dirname(os.path.abspath(__file__)))), config.DATA_DIR, "sector_autobuy")
         if not self.scan.history_cache_path:
             self.scan.history_cache_path = os.path.join(self.data_dir, "history.pkl")
+        if not self.chan_f6b.history_cache_path:
+            self.chan_f6b.history_cache_path = os.path.join(self.data_dir, "chan_history.pkl")
         self.validate()
 
+    def as_dict(self):
+        return {name: vars(getattr(self, name)).copy()
+                for name in ("schedule", "scan", "selection", "autobuy", "chan_f6b")}
+
     def validate(self):
+        import math
+        if self.scan.strategy_mode not in ("ma20_pullback", "chan_f6b", "both"):
+            raise ValueError("选股方式必须为板块共振、缠论或联合模式")
+        if (not self.chan_f6b.allowed_industries or
+                not 0 <= self.chan_f6b.min_strong_fx_ratio < 1 or
+                not math.isfinite(self.chan_f6b.min_strong_fx_ratio) or
+                self.chan_f6b.minimum_bars < 60 or
+                self.chan_f6b.chan_kline_count < self.chan_f6b.minimum_bars or
+                self.chan_f6b.chan_kline_count > 800 or
+                self.chan_f6b.max_bi_klc_gap < 1 or self.chan_f6b.max_seg_klc_gap < 1):
+            raise ValueError("缠论行业、历史根数或确认参数无效")
+        from .provider import TDX_56_INDUSTRIES
+        if any(str(value) not in TDX_56_INDUSTRIES and str(value) not in TDX_56_INDUSTRIES.values()
+               for value in self.chan_f6b.allowed_industries):
+            raise ValueError("缠论行业名称或代码无效")
+        if (not math.isfinite(self.chan_f6b.combined_bonus) or
+                not 0 <= self.chan_f6b.combined_bonus <= 100):
+            raise ValueError("缠论联合加分必须为 0~100 的有限数值")
+        if not any((self.chan_f6b.include_t1p, self.chan_f6b.include_seg_bsp, self.chan_f6b.include_t1)):
+            raise ValueError("缠论必须选择至少一种买点")
         for mode in (self.scan.sector_formula_mode, self.scan.stock_formula_mode):
             if mode not in ("strict", "balanced", "both"):
                 raise ValueError("尾盘公式模式必须为 strict/balanced/both")

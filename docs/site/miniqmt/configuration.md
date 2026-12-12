@@ -655,3 +655,17 @@ miniQMT 内部统一使用 `000001.SZ` / `600036.SH` / `920118.BJ` 格式。用�
 ```
 
 也可写裸代码（如 `000001`、`600036`、`920118`），系统会按上文交易所规则自动补全后缀；发布配置建议仍显式写后缀，方便人工审阅。
+
+### 缠论选股参数
+
+尾盘默认 ma20_pullback；chan_f6b 显示“缠论”，both 为“尾盘板块共振＋缠论（联合）”。这些选项只选择扫描算法，不启用实盘。
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| SECTOR_AUTOBUY_STRATEGY_MODE | ma20_pullback | ma20_pullback / chan_f6b / both |
+| SECTOR_AUTOBUY_CHAN_STRENGTH | 0.06 | 缠论底分型反弹比例，须为 0~1 的有限数值 |
+| SECTOR_AUTOBUY_CHAN_BARS | 800 | 缠论前复权历史根数，120~800 |
+
+其他算法参数集中在根 config.py 的 SECTOR_AUTOBUY_CONFIG.chan_f6b，含行业白名单、买点种类、笔/线段间隔及联合加分。
+两种算法使用独立缓存，联合模式要求两者就绪。设置后通过尾盘控制页先预热、模拟验证，再按原交易条件运行。
+说明见[缠论与联合尾盘选股](autobuy.md#chan-autobuy)。

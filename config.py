@@ -183,6 +183,7 @@ SECTOR_AUTOBUY_CONFIG = {
         "mootdx_servers": [["117.34.114.14", 7709], ["218.75.126.9", 7709],
                           ["115.238.90.165", 7709]],
         "mootdx_timeout": 6, "max_workers": 6, "kline_count": 85,
+        "strategy_mode": "ma20_pullback", "minimum_cache_bars": 65,
         "sector_universe": "all_sectors", "sector_formula_mode": "balanced",
         "stock_formula_mode": "both", "enable_intraday_volume_projection": True,
         "allow_main_board": True, "allow_chinext": True,
@@ -190,6 +191,16 @@ SECTOR_AUTOBUY_CONFIG = {
         "skip_limit_up": True, "tdxhy_cfg_path": "",
         "enable_block_concept_mapping": True,
         "history_cache_path": "", "timeout_seconds": 300,
+    },
+    "chan_f6b": {
+        "chan_kline_count": 800, "minimum_bars": 120, "history_cache_path": "",
+        "allowed_industries": ["银行", "商贸代理", "交通设施", "水务",
+                               "保险", "食品饮料", "运输服务", "船舶"],
+        "include_t1p": True, "include_seg_bsp": True, "include_t1": False,
+        "min_strong_fx_ratio": 0.06, "require_confirm_yang": True,
+        "max_bi_klc_gap": 4, "max_seg_klc_gap": 30, "bi_strict": True,
+        "divergence_rate": 0.9, "min_zs_cnt": 1, "zs_combine": True, "macd_algo": "peak",
+        "combined_bonus": 10.0,
     },
     "selection": {
         "top_n": 3, "stock_pool_scope": "resonance_first", "max_per_sector": 1,
@@ -204,6 +215,9 @@ SECTOR_AUTOBUY_CONFIG = {
 }
 # 控制台配置写入 .env，环境变量与默认值共同生成生效配置。
 SECTOR_AUTOBUY_ENV_FIELDS = {
+    "SECTOR_AUTOBUY_STRATEGY_MODE": ("scan", "strategy_mode", "str"),
+    "SECTOR_AUTOBUY_CHAN_STRENGTH": ("chan_f6b", "min_strong_fx_ratio", "float"),
+    "SECTOR_AUTOBUY_CHAN_BARS": ("chan_f6b", "chan_kline_count", "int"),
     "SECTOR_AUTOBUY_TIME": ("schedule", "daily_times", "time"),
     "SECTOR_AUTOBUY_WINDOW_MINUTES": ("schedule", "trigger_window_minutes", "int"),
     "SECTOR_AUTOBUY_TOP_N": ("selection", "top_n", "int"),
@@ -233,6 +247,8 @@ def get_sector_autobuy_config(environ=None):
         value = str(value).strip()
         if kind == "int":
             value = int(value)
+        elif kind == "float":
+            value = float(value)
         elif kind == "time":
             value = [part.strip() for part in value.split(",")]
         elif kind == "bool":

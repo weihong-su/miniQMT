@@ -14,6 +14,8 @@
         "test.test_autobuy",
         "test.test_sector_formula_samples",
         "test.test_sector_autobuy",
+        "test.test_chan_autobuy",
+        "test.test_chan_unattended_option",
         "test.test_autobuy_unattended",
         "test.test_autobuy_console_20261211",
         "test.test_autobuy_log_audit_20261211",
@@ -209,6 +211,7 @@
       "description": "验证系统整体功能",
       "modules": [
         "test.test_system_integration",
+        "test.test_regression_reporting",
         "test.test_unattended_operation",
         "test.test_thread_monitoring",
         "test.test_premarket_xttrader_reinit",

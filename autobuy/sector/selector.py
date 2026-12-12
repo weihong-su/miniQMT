@@ -27,6 +27,12 @@ class SelectionResult:
     skipped_counts: Dict[str, int]
 
 def score_stock_candidate(cand: StockCandidate) -> float:
+    if cand.details.get('strategy') == 'chan_f6b':
+        import math
+        score = float(cand.details['precomputed_score'])
+        if not math.isfinite(score):
+            raise ValueError('缠论候选分数必须是有限数值')
+        return round(max(0, min(100, score)), 2)
 
     score = 0.0
 

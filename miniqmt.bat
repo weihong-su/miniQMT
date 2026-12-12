@@ -16,6 +16,7 @@ REM     3. launcher.ini ENV_TYPE/UV_VENV_DIR or CONDA_ENV
 REM     4. Project .venv / venv
 REM     5. python in PATH
 REM
+REM   AutoBuy task: chan-autobuy-prewarm / chan-autobuy-start --simulate
 REM   Gateway commands (same CLI as scripts\_launcher.py):
 REM     xqm-backend --account ID --backend ipc --ipc-root C:\QuantIPC
 REM     xqm-ipc-status --account ID

@@ -98,8 +98,18 @@ DEPENDENCY_MESSAGES = {
 # ---------------------------------------------------------------------------
 # 配置数据类
 # ---------------------------------------------------------------------------
+def is_tail_strategy(strategy):
+    return strategy in ("sector_pullback", "chan_f6b")
+
+
+def canonical_source(strategy):
+    """缠论与尾盘共用服务端来源协议及防重身份。"""
+    return "sector_pullback" if is_tail_strategy(strategy) else strategy
+
+
 @dataclass
 class AutoBuyConfig:
+    strategy: str = "candidate_pool"
     # [web]
     base_url: str = "http://127.0.0.1:5000"
     api_token: str = ""
@@ -155,6 +165,8 @@ class AutoBuyConfig:
 
     def validate(self) -> None:
         """校验关键字段，非法时抛 ValueError。"""
+        if self.strategy not in ("candidate_pool", "sector_pullback", "chan_f6b"):
+            raise ValueError("自动买入任务必须为候选池、尾盘共振或缠论")
         for name in ("code_column", "date_column"):
             val = getattr(self, name)
             if not _IDENT_RE.match(val):

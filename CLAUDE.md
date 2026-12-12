@@ -250,6 +250,13 @@ Get-Content logs/qmt_trading.log -Wait  # Windows PowerShell
 - 自有库维护与主程序通过锁和日期标记协调，先备份再分批清理；业务和依赖日志各只有一个写入入口。参数集中在根 `config.py`。
 - 验收见 [无人值守报告](docs/plans/autobuy_unattended_report_20261210.md)：4310 次回归通过，7 天实机连续验收尚未完成。
 
+### 缠论尾盘接入（2026-12-12）
+
+- 保留原默认；无人值守任务直接支持 candidate_pool / sector_pullback / chan_f6b（缠论）。缠论使用原尾盘来源协议及防重身份；scan.strategy_mode 的联合选项仍保留。
+- 缠论与原公式独立缓存，联合模式两份都须通过日期/签名/校验和核验。模式随运行配置保存和恢复；同账号日期时点防重记录跨模式共用。
+- 算法通过包内 MIT 核心计算，内部导入隔离到 autobuy.sector.vendor.chan_py，不修改全局 sys.path 注入上游顶级包；保留许可证。
+- 不复制上游独立交易客户端或去重账本，继续复用自动买入协议与未知提交只读核对。回归见 test/test_chan_autobuy.py；最终有效覆盖 40 组、141 模块、3098 项全部通过，统计口径见[缠论报告](docs/plans/chan_autobuy_report_20261212.md)。
+
 ### XtQuantManager 文件 IPC 后端（2026-12-12）
 
 - 网关账号支持 `backend=ipc` 和可选 `ipc_root`，默认仍为 `xttrader`。IPC 不要求 `qmt_path`；主程序仅开启 HTTP 通道，服务端账号后端选择与主程序互斥开关分层。
@@ -1006,7 +1013,7 @@ thread_monitor.get_status()
 | `settlement_export` | critical | 交割单、快照、净值、手续费及券商导入导出 |
 | `fast` | critical | 快速验证子集（当前配置 61 个模块、1567 项用例） |
 
-**测试统计（v3.9.9）**：2026-12-12 使用 Python 3.9.23，在样例账号、模拟模式的隔离源码副本执行 `test/run_ipc_audit.py --all-regression`：**40 组、140 个唯一模块、3072 项用例全部通过，0 失败、0 错误、0 跳过、0 模块加载失败，成功率 100%**，耗时 1537.617 秒。分组重复模块去重执行，不与历史重复覆盖次数或源代码行覆盖率混淆。详见[发布报告](docs/plans/release_v3.9.9_report_20261212.md)。
+**测试统计（v3.9.9 正式发布）**：2026-12-12，在隔离模拟副本实际执行原回归器 `--all-with-fast`：**40 组、197 次模块执行、4513 次用例执行全部通过**，失败/错误/跳过/加载失败均为 0。与 v3.9.8 的 4188 次同口径，增加 325 次。另报 136 个唯一配置模块、2971 个唯一配置用例；额外网关专项 7 模块 140 项通过，合并唯一覆盖为 143 模块、3111 用例。此前 3072/3098 为开发阶段去重口径。详见[正式发布报告](docs/plans/release_v3.9.9_republish_report_20261212.md)。
 
 ### 编写新测试的规范
 

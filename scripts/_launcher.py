@@ -1796,11 +1796,14 @@ def _autobuy_environment():
     return env
 
 
-def _sector_config(environ=None):
+def _sector_config(environ=None, strategy=None):
     import config
     from autobuy.sector.config import AppConfig
     env = _autobuy_environment() if environ is None else environ
-    return AppConfig(config.get_sector_autobuy_config(env))
+    values = config.get_sector_autobuy_config(env)
+    if (strategy or env.get("MINIQMT_AUTOBUY_STRATEGY")) == "chan_f6b":
+        values["scan"]["strategy_mode"] = "chan_f6b"
+    return AppConfig(values)
 
 
 def _save_sector_config(key, value):
@@ -1810,10 +1813,13 @@ def _save_sector_config(key, value):
     value = str(value).strip()
     if key not in allowed or not value or "\n" in value or "\r" in value:
         raise ValueError("配置项或输入值无效")
+    if key == "MINIQMT_AUTOBUY_STRATEGY":
+        value = {"1": "candidate_pool", "2": "sector_pullback", "3": "chan_f6b",
+                 "候选池": "candidate_pool", "尾盘共振": "sector_pullback", "缠论": "chan_f6b"}.get(value, value)
     env = _autobuy_environment()
     env[key] = value
-    if env.get("MINIQMT_AUTOBUY_STRATEGY", "candidate_pool") not in ("candidate_pool", "sector_pullback"):
-        raise ValueError("策略必须为 candidate_pool 或 sector_pullback")
+    if env.get("MINIQMT_AUTOBUY_STRATEGY", "candidate_pool") not in ("candidate_pool", "sector_pullback", "chan_f6b"):
+        raise ValueError("任务必须为 candidate_pool / sector_pullback / chan_f6b（缠论）")
     _sector_config(env)
     _write_env_key(key, value)
     os.environ[key] = value
@@ -1823,7 +1829,7 @@ def cmd_autobuy_config(_args):
     """配置尾盘参数，所有默认值和字段定义均取自根 config.py。"""
     import config
     fields = [
-        ("1", "MINIQMT_AUTOBUY_STRATEGY", "默认策略", "candidate_pool / sector_pullback"),
+        ("1", "MINIQMT_AUTOBUY_STRATEGY", "无人值守默认任务", "1=候选池 / 2=尾盘共振 / 3=缠论；也可填英文值"),
         ("2", "SECTOR_AUTOBUY_TIME", "触发时间", "14:00~14:59，多时点用逗号分隔"),
         ("3", "SECTOR_AUTOBUY_WINDOW_MINUTES", "窗口分钟", "窗口不能超过 15:00"),
         ("4", "SECTOR_AUTOBUY_TOP_N", "选股数量", "正整数"),
@@ -1838,6 +1844,9 @@ def cmd_autobuy_config(_args):
         ("e", "SECTOR_AUTOBUY_DEDUP_DAYS", "防重自然日", "-1=永久，0=当天"),
         ("f", "SECTOR_AUTOBUY_WORKERS", "扫描线程", "1~16"),
         ("g", "SECTOR_AUTOBUY_SCAN_TIMEOUT", "扫描超时秒数", "正整数"),
+        ("h", "SECTOR_AUTOBUY_STRATEGY_MODE", "尾盘选股方式", "ma20_pullback=板块共振 / chan_f6b=缠论 / both=联合"),
+        ("i", "SECTOR_AUTOBUY_CHAN_STRENGTH", "缠论强底分型反弹", "比例，例如 0.06"),
+        ("j", "SECTOR_AUTOBUY_CHAN_BARS", "缠论历史根数", "120~800"),
     ]
     while True:
         print("\n  自动筛选与尾盘买入配置")
@@ -1873,6 +1882,15 @@ def cmd_sector_autobuy_start(args=None):
                              strategy="sector_pullback")
 
 
+def cmd_chan_autobuy_start(args=None):
+    return cmd_autobuy_start(args, simulate=bool(getattr(args, "simulate", False)),
+                             strategy="chan_f6b")
+
+
+def cmd_chan_autobuy_prewarm(_args):
+    return cmd_autobuy_start(simulate=True, strategy="chan_f6b", prewarm=True)
+
+
 def cmd_sector_autobuy_prewarm(_args):
     return cmd_autobuy_start(simulate=True, strategy="sector_pullback", prewarm=True)
 
@@ -1881,8 +1899,15 @@ def cmd_sector_autobuy_menu(_args):
     """尾盘入口复用自动买入服务的同一个 PID、状态及日志。"""
     while True:
         print("\n  尾盘选股与买入控制")
+        try:
+            from autobuy.sector.chan import strategy_label
+            print("  当前选股: " + strategy_label(_sector_config()))
+        except (ValueError, TypeError) as error:
+            print(f"  尾盘配置无效: {error}")
         print("  [1] 功能配置       [2] 缓存预热（仅行情）")
-        print("  [3] 模拟启动       [4] 实盘启动（会真实下单）")
+        print("  [3] 尾盘模拟启动   [4] 尾盘实盘启动（会真实下单）")
+        print("  [c] 缠论模拟启动   [d] 缠论实盘启动（会真实下单）")
+        print("  [e] 缠论缓存预热（仅行情）；恢复任务保存所选任务")
         print("  [5] 停止自动买入   [6] 查看状态   [7] 查看日志")
         print("  [8] 启用无人值守恢复   [9] 停用无人值守恢复   [a] 恢复核验")
         print("  [b] 返回服务管理")
@@ -1895,6 +1920,10 @@ def cmd_sector_autobuy_menu(_args):
             cmd_sector_autobuy_prewarm(None)
         elif choice in ("3", "4"):
             cmd_sector_autobuy_start(argparse.Namespace(simulate=choice == "3"))
+        elif choice in ("c", "d"):
+            cmd_chan_autobuy_start(argparse.Namespace(simulate=choice == "c"))
+        elif choice == "e":
+            cmd_chan_autobuy_prewarm(None)
         elif choice == "5":
             cmd_autobuy_stop(None)
         elif choice == "6":
@@ -1964,19 +1993,21 @@ def cmd_autobuy_start(args=None, simulate: bool = False, strategy=None, prewarm=
         return 1
 
     strategy = strategy or _env_value("MINIQMT_AUTOBUY_STRATEGY", "candidate_pool")
-    if strategy not in ("candidate_pool", "sector_pullback"):
+    if strategy not in ("candidate_pool", "sector_pullback", "chan_f6b"):
         print("  自动买入策略无效，未启动")
         return 1
     env = _autobuy_environment()
-    if strategy == "sector_pullback":
+    if strategy in ("sector_pullback", "chan_f6b"):
         try:
-            _sector_config(env)
+            selected_cfg = _sector_config(env, strategy=strategy)
         except (ValueError, TypeError) as exc:
             print(f"  尾盘配置无效，未启动: {exc}")
             return 1
         env["SECTOR_AUTOBUY_SIMULATION_MODE"] = "true" if simulate or prewarm else "false"
     mode_label = "缓存预热（仅行情）" if prewarm else ("模拟运行" if simulate else "实盘")
-    print(f"  启动模式: {mode_label} 策略={strategy}")
+    from autobuy.sector.chan import strategy_label
+    display_strategy = strategy_label(selected_cfg) if strategy in ("sector_pullback", "chan_f6b") else "候选池"
+    print(f"  启动模式: {mode_label} 策略={display_strategy}")
 
     port, port_src = (None, "只读行情任务") if prewarm else _detect_running_web_port()
     if port is not None:
@@ -2097,6 +2128,7 @@ def cmd_autobuy_status(_args) -> int:
         print("  候选/通过 : 尚无选股结果")
     phase = PHASE_LABELS.get(st.get("phase"), display(st.get("phase")))
     result = STATUS_LABELS.get(st.get("status"), display(st.get("status")))
+    print(f"  选股方式 : {st.get('strategy_label') or ('尾盘板块共振' if st.get('strategy') == 'sector_pullback' else '候选池')}")
     print(f"  阶段/结果 : {phase} / {result}")
     task = TASK_LABELS.get(st.get("last_task_kind"), "尚无完成任务")
     print(f"  最近任务 : {task}  {display(st.get('last_task_at'), '')}")
@@ -3311,6 +3343,9 @@ def main() -> int:
     sp = sub.add_parser("sector-autobuy-start")
     sp.add_argument("--simulate", action="store_true", help="模拟运行，不发送买入请求")
     sub.add_parser("sector-autobuy-prewarm")
+    sp = sub.add_parser("chan-autobuy-start", help="启动缠论无人值守任务")
+    sp.add_argument("--simulate", action="store_true", help="模拟运行，不发送买入请求")
+    sub.add_parser("chan-autobuy-prewarm", help="预热缠论缓存，不发送买入请求")
 
     sub.add_parser("settlement-migrate")
     sub.add_parser("settlement-backfill")
@@ -3349,6 +3384,8 @@ def main() -> int:
         "sector-autobuy": cmd_sector_autobuy_menu,
         "sector-autobuy-start": cmd_sector_autobuy_start,
         "sector-autobuy-prewarm": cmd_sector_autobuy_prewarm,
+        "chan-autobuy-start": cmd_chan_autobuy_start,
+        "chan-autobuy-prewarm": cmd_chan_autobuy_prewarm,
         "settlement-migrate":  cmd_settlement_migrate,
         "settlement-backfill": cmd_settlement_backfill,
         "settlement-import":   cmd_settlement_import,
