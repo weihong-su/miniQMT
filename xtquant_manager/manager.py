@@ -70,11 +70,20 @@ class XtQuantManager:
             True = 注册并连接成功，False = 连接失败（账号仍被注册）
         """
         with self._registry_lock:
+            current = self._accounts.get(config.account_id)
+            if (current is not None and hasattr(current, 'has_live_requests') and
+                    (current.config.backend != config.backend or current.config.ipc_root != config.ipc_root)
+                    and current.has_live_requests()):
+                raise ValueError("账号有在途或未知委托，禁止切换后端或 IPC 目录")
             if config.account_id in self._accounts:
                 logger.info(f"账号 {config.account_id[:4]}*** 已存在，先断开旧实例")
                 self._accounts[config.account_id].disconnect()
 
-            account = XtQuantAccount(config)
+            if config.backend == 'ipc':
+                from .ipc_account import XtQuantIpcAccount
+                account = XtQuantIpcAccount(config)
+            else:
+                account = XtQuantAccount(config)
             self._accounts[config.account_id] = account
 
         connected = account.connect()
@@ -145,11 +154,14 @@ class XtQuantManager:
         price: float,
         strategy_name: str = "",
         order_remark: str = "",
+        request_id: str = None,
     ) -> int:
-        """下单，失败返回 -1"""
-        return self.get_account(account_id).order_stock(
+        """下单；IPC 使用稳定请求身份，原生后端保留现有签名。"""
+        account = self.get_account(account_id)
+        kwargs = {"request_id": request_id} if account.config.backend == "ipc" else {}
+        return account.order_stock(
             stock_code, order_type, order_volume, price_type, price,
-            strategy_name, order_remark,
+            strategy_name, order_remark, **kwargs,
         )
 
     def cancel_order(self, account_id: str, order_id: int) -> int:
@@ -179,6 +191,9 @@ class XtQuantManager:
     def get_full_tick(self, account_id: str, stock_codes: List[str]) -> dict:
         """获取全推行情"""
         return self.get_account(account_id).get_full_tick(stock_codes)
+
+    def get_instrument_detail(self, account_id: str, stock_code: str) -> dict:
+        return self.get_account(account_id).get_instrument_detail(stock_code)
 
     def get_market_data_ex(
         self,

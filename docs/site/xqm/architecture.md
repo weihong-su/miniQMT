@@ -29,9 +29,28 @@
 └──────────────────────────────────────────────────────────┘
 ```
 
-**核心设计原则**：xtquant 接口（xttrader/xtdata）运行在本机，XtQuantManager 将其包装为 HTTP 服务；调用方通过 HTTP 客户端访问，不直接依赖 xtquant。切换 `ENABLE_XTQUANT_MANAGER` 开关即可在直连模式和 HTTP 模式间透明切换，无需改动业务代码。
+**核心设计原则**：HTTP 调用方通过统一账号接口访问原生或 IPC 后端。原生账号使用本机 xtquant；IPC 账号读写共享文件，由大 QMT 模型交易主线程调用原生接口。后端选择与主程序 HTTP 通道分层配置。
 
 ---
+
+## 网关文件 IPC 后端（v3.9.9）
+
+```mermaid
+flowchart LR
+    C[miniQMT / HTTP 调用方] --> G[XtQuantManager]
+    G --> N[原生 xttrader 账号]
+    G --> I[XtQuantIpcAccount]
+    I --> R[本地请求台账]
+    I --> F[账号独立 IPC 文件]
+    F --> Q[大 QMT 模型交易执行器]
+    Q --> B[柜台回报]
+    B --> F
+```
+
+主程序选择 HTTP 通道，网关按账号 backend 选择原生或文件 IPC。互斥开关只负责主程序路由，不能同时开启 HTTP 与本机 IPC。
+IPC 根目录按实例传入；请求台账保留稳定 request_id 和未知结果，终态依赖柜台回报。HTTP 客户端轮询投递真实分笔，主程序继续按真实成交身份记账。
+内嵌网关不另启自动策略，由主程序负责；独立网关按配置启用自己的监控。
+控制台服务管理页 [x]/[y]/[z] 提供停机配置、只读诊断与回执核对，通道总控 [7] 选择 HTTP。部署见 [网关 IPC 指南](guides/file-ipc.md)。
 
 ## 健康监控三级策略
 
@@ -60,7 +79,9 @@ Level 2         reconnect()       指数退避重连（60s → 120s → ... → 
 | 文件 | 职责 |
 |------|------|
 | `account.py` | 单账号封装（`XtQuantAccount`）：连接、超时、指标收集 |
-| `manager.py` | 多账号注册表（`XtQuantManager` 单例） |
+| `manager.py` | 多账号注册表与账号后端工厂（`XtQuantManager` 单例） |
+| `ipc_account.py` | 文件 IPC 账号、字段转换、就绪与生命周期 |
+| `request_store.py` | 本地 SQLite 请求防重台账，保留未知提交状态 |
 | `health_monitor.py` | 后台健康检查线程（三级策略 + 指数退避） |
 | `stop_profit.py` | **动态止盈止损监控** — 后台线程，复用 `position_manager.py` 算法 |
 | `server.py` | FastAPI 路由定义（所有 `/api/v1/` 端点，含止盈止损 API） |

@@ -299,7 +299,7 @@ class PositionManager:
             if self.qmt_trader is None:
                 try:
                     self.qmt_trader = _create_qmt_trader()
-                    self.qmt_connected = True
+                    self.qmt_connected = self.qmt_trader.connect() is not None
                     logger.info("[RECONNECT] XtQuantManager 模式: 已创建 XtQuantClient")
                 except Exception as e:
                     logger.error(f"[RECONNECT] 创建 XtQuantClient 失败: {e}")
@@ -439,12 +439,14 @@ class PositionManager:
         """
         if config.ENABLE_SIMULATION_MODE:
             return False
-        if getattr(config, 'ENABLE_XTQUANT_MANAGER', False):
-            return False
         with self._reconnect_lock:
             if self._reconnect_in_progress:
                 return False
         trader = self.qmt_trader
+        if getattr(config, 'ENABLE_XTQUANT_MANAGER', False):
+            from xtquant_manager.client import XtQuantClient
+            if not isinstance(trader, XtQuantClient):
+                return False
         if trader is None or not hasattr(trader, 'ping_xttrader'):
             return False
         try:
@@ -541,7 +543,7 @@ class PositionManager:
             self._invalidate_positions_cache(f"强制回源: {reason}" if reason else "强制回源")
             timeout = timeout if timeout is not None else config.MONITOR_CALL_TIMEOUT
             run_with_timeout(self.get_all_positions, timeout)
-            if (config.ENABLE_QMT_IPC_FALLBACK and
+            if (
                     getattr(self.qmt_trader, "position_snapshot_valid", None) is False):
                 logger.warning(f"IPC 持仓来源不可用，保留缓存且不标记为实盘刷新成功（{reason}）")
                 return False
@@ -1424,7 +1426,7 @@ class PositionManager:
                     self.last_position_update_time = current_time
                     logger.debug(f"更新持仓缓存，共 {len(self.positions_cache)} 条记录")
                 except Exception as e:
-                    if (config.ENABLE_QMT_IPC_FALLBACK and
+                    if (
                             getattr(self.qmt_trader, 'position_snapshot_valid', None) is False):
                         log_throttled(logger, logging.WARNING, 'ipc_position_unavailable',
                                       f'[IPC] 持仓快照不可用，保留最后有效持仓: {e}')
@@ -5281,7 +5283,7 @@ class PositionManager:
                     last_loop_time = time.time()
                     continue
 
-                if (config.ENABLE_QMT_IPC_FALLBACK and
+                if (
                         getattr(self.qmt_trader, 'position_snapshot_valid', None) is False):
                     log_throttled(logger, logging.WARNING, 'ipc_position_unavailable',
                                   '[IPC] 持仓来源不可用，保留缓存并等待新快照')

@@ -96,20 +96,26 @@ class TradingExecutor:
 
     def _has_recent_unknown_order_submission(self, stock_code, side):
         cooldown = float(getattr(config, 'ASYNC_ORDER_UNKNOWN_COOLDOWN_SECONDS', 300))
-        if cooldown <= 0 and str(side).upper() != 'BUY':
-            return False
-
         submissions = self._unknown_order_submissions_map()
         key = self._unknown_order_key(stock_code, side)
         info = submissions.get(key)
         if not info:
             return False
+        if cooldown <= 0 and str(side).upper() != 'BUY' and not info.get('request_id'):
+            return False
 
         seq = info.get('seq')
         qmt_trader = getattr(self.position_manager, 'qmt_trader', None)
         mapped_order_id = None
+        if info.get('request_id') and callable(getattr(qmt_trader, 'get_request', None)):
+            try:
+                receipt = qmt_trader.get_request(info['request_id'])
+                if receipt:
+                    mapped_order_id = -1 if receipt.get('status') in ('error', 'rejected') else receipt.get('order_id')
+            except Exception:
+                pass
         get_cached = getattr(self.position_manager, '_get_cached_order_id_mapping', None)
-        if callable(get_cached) and not type(get_cached).__module__.startswith('unittest.mock'):
+        if not mapped_order_id and callable(get_cached) and not type(get_cached).__module__.startswith('unittest.mock'):
             try:
                 mapped_order_id = get_cached(seq)
             except Exception as e:
@@ -139,14 +145,14 @@ class TradingExecutor:
             )
             return True
 
-        if str(side).upper() == 'BUY':
-            logger.warning(f"[E_ORDER_UNKNOWN_GUARD] {stock_code} 买入结果仍未知，等待委托核对")
+        if str(side).upper() == 'BUY' or info.get('request_id'):
+            logger.warning(f"[E_ORDER_UNKNOWN_GUARD] {stock_code} 委托结果仍未知，等待只读核对")
             return True
         submissions.pop(key, None)
         return False
 
     def _mark_unknown_order_submission(self, stock_code, side, seq, price, volume, strategy,
-                                       signal_type=None, signal_info=None):
+                                       signal_type=None, signal_info=None, request_id=None):
         self._unknown_order_submissions_map()[self._unknown_order_key(stock_code, side)] = {
             'seq': seq,
             'timestamp': time.time(),
@@ -155,6 +161,7 @@ class TradingExecutor:
             'strategy': strategy,
             'signal_type': signal_type,
             'signal_info': dict(signal_info or {}),
+            'request_id': request_id,
         }
 
     def _order_query_match_price(self, price_type, price):
@@ -170,7 +177,8 @@ class TradingExecutor:
 
     def _quote_api(self):
         """IPC 行情直接读取大 QMT 导出，不反向连接失效的本地服务。"""
-        if getattr(config, 'ENABLE_QMT_IPC_FALLBACK', False):
+        if (getattr(config, 'ENABLE_QMT_IPC_FALLBACK', False) or
+                getattr(config, 'ENABLE_XTQUANT_MANAGER', False)):
             api = getattr(self.data_manager, 'xt', None)
             if api is None:
                 from data_manager import _create_xtdata
@@ -235,8 +243,9 @@ class TradingExecutor:
         order_key = str(order_id)
         with self._buy_risk_lock:
             for key, entry in list(self.order_cache.items()):
-                if (entry.get('risk_reservation') and info.get('seq') is not None and
-                        str(entry.get('risk_order_id')) == str(info['seq']) and
+                if (entry.get('risk_reservation') and
+                        ((info.get('seq') is not None and str(entry.get('risk_order_id')) == str(info['seq'])) or
+                         (info.get('request_id') and entry.get('gateway_request_id') == info['request_id'])) and
                         entry.get('stock_code') == str(stock_code).split('.')[0]):
                     if str(order_id) == '-1':
                         self.order_cache.pop(key, None)
@@ -1828,7 +1837,7 @@ class TradingExecutor:
             logger.warning(f"[买入敞口拒绝] {stock_code} 风控证据不可用: {exc}")
             return None
 
-    def _update_buy_reservation(self, key, order_id=None, release=False):
+    def _update_buy_reservation(self, key, order_id=None, release=False, request_id=None):
         if not key:
             return
         with self._buy_risk_lock:
@@ -1836,6 +1845,8 @@ class TradingExecutor:
                 self.order_cache.pop(key, None)
             elif key in self.order_cache:
                 self.order_cache[key]['risk_order_id'] = order_id
+                if request_id:
+                    self.order_cache[key]['gateway_request_id'] = request_id
 
     def buy_stock(self, stock_code, volume=None, price=None, amount=None, price_type=xtc.FIX_PRICE,
                   callback=None, strategy='default', signal_type=None, signal_info=None, request_id=None):
@@ -2048,7 +2059,9 @@ class TradingExecutor:
                             amount=volume,
                             price_type=price_type,
                             strategy_name=strategy,
-                            order_remark=order_remark
+                            order_remark=order_remark,
+                            **({"request_id": request_id} if request_id and
+                               getattr(self.position_manager.qmt_trader, 'source_backend', None) == 'ipc' else {})
                         )
 
                         # 关键修复: 转换 seq 号为真实 order_id
@@ -2153,8 +2166,12 @@ class TradingExecutor:
                             time.sleep(1)  # 等待1秒再重试
                     except Exception as e:
                         logger.error(f"[E_ORDER_BUY_003] 买入 {formatted_stock_code} 提交结果未知: {e}，保留预占并停止重试")
+                        gateway_request = getattr(e, 'request_id', None)
                         self._mark_unknown_order_submission(
-                            formatted_stock_code, 'BUY', None, price, volume, strategy)
+                            formatted_stock_code, 'BUY', None, price, volume, strategy,
+                            signal_type=signal_type, signal_info=signal_info, request_id=gateway_request)
+                        if gateway_request:
+                            self._update_buy_reservation(risk_key, request_id=gateway_request)
                         break
 
                 if submitted_but_unconfirmed:
@@ -2490,6 +2507,13 @@ class TradingExecutor:
                             time.sleep(1)
 
                     except Exception as e:
+                        gateway_request = getattr(e, 'request_id', None)
+                        if gateway_request:
+                            self._mark_unknown_order_submission(
+                                formatted_stock_code, 'SELL', None, price, volume, strategy,
+                                signal_type=signal_type, signal_info=signal_info, request_id=gateway_request)
+                            logger.error(f"[E_ORDER_SELL_UNKNOWN] 卖出 {formatted_stock_code} 结果未知，保留原请求并停止重试")
+                            break
                         logger.error(f"[E_ORDER_SELL_003] 卖出 {formatted_stock_code} 发生异常: {str(e)}，将在1秒后重试 ({retry_count + 1}/{max_retries})")
                         retry_count += 1
                         time.sleep(1)

@@ -212,6 +212,7 @@ python scripts/_launcher.py menu    # 等效命令
 | | [3] | → **数据与配置**页 |
 | 环境与部署 | [0]-[4] | 首次向导、检查环境、装依赖、校验配置、git pull |
 | 服务管理 | [d]-[i] | XtQuantManager 网关 启动/停止/状态/UI/重启/日志 |
+| | [x]-[z] | 网关账号后端配置 / IPC 只读诊断 / 原请求只读核对 |
 | | [j]-[m],[v],[w] | 自动买入 启动(实盘)/停止/状态/日志，[v]=模拟启动(不下单)，[w]=尾盘筛选配置、预热与启停 |
 | 数据与配置 | [n]-[p] | Tushare / 大QMT IPC / XtTrader 通道总控 |
 | | [r]-[u] | 交割单：迁移 / 历史回填 / 导入对账单 / 导出 |
@@ -248,6 +249,15 @@ Get-Content logs/qmt_trading.log -Wait  # Windows PowerShell
 - 尾盘预热使用带校验和、口径和参数签名的缓存，检查点不能覆盖上一份完整快照；Windows 原子替换短暂占用使用有限退避。
 - 自有库维护与主程序通过锁和日期标记协调，先备份再分批清理；业务和依赖日志各只有一个写入入口。参数集中在根 `config.py`。
 - 验收见 [无人值守报告](docs/plans/autobuy_unattended_report_20261210.md)：4310 次回归通过，7 天实机连续验收尚未完成。
+
+### XtQuantManager 文件 IPC 后端（2026-12-12）
+
+- 网关账号支持 `backend=ipc` 和可选 `ipc_root`，默认仍为 `xttrader`。IPC 不要求 `qmt_path`；主程序仅开启 HTTP 通道，服务端账号后端选择与主程序互斥开关分层。
+- IPC 根目录通过实例传入，不在并发请求中修改全局配置。心跳、账户和报价分别核验，失败不得解释为空仓。
+- HTTP 交易使用稳定 `request_id` 与本地 SQLite 台账；重放返回原委托号，未知结果只读核对，不因冷却到期重发。保留台账、claims、processing 和回执/归档证据。
+- HTTP 客户端提供真实成交/委托/断连回报与委托号映射，远端报价保留 `_tradable`。自动策略必须使用新鲜报价。
+- 内嵌网关由主程序负责策略，网关自动止盈止损关闭；独立网关完整透传配置中的止盈止损开关和参数。
+- 配套大 QMT 执行器版本为 `2026.12.12.1`，需同步部署。新增回归组 `xqm_ipc`；优先使用隔离运行器 `test/run_ipc_audit.py`，部署见 [IPC 网关指南](docs/site/xqm/guides/file-ipc.md)。
 
 ### IPC 启动与投递约束（2026-11-27）
 
@@ -943,7 +953,7 @@ thread_monitor.get_status()
 
 ## 测试框架架构
 
-测试代码位于 [test/](test/) 目录，使用标准 `unittest`。当前回归配置见 [test/integration_test_config.json](test/integration_test_config.json)，包含 39 个测试组（含 `fast` 快速子集）。
+测试代码位于 [test/](test/) 目录，使用标准 `unittest`。当前回归配置见 [test/integration_test_config.json](test/integration_test_config.json)，包含 40 个测试组（含 `fast` 快速子集和 `xqm_ipc` 网关接入组）。
 
 ### 测试基础设施
 
@@ -984,6 +994,7 @@ thread_monitor.get_status()
 | `grid_full_range_coverage` | critical | 全网格区间覆盖（114个用例，A-K 11个套件） |
 | `grid_true_pnl` | critical | 网格 True P&L / LIFO 真实盈亏验证 |
 | `grid_simulation` | high | 价格模拟测试（30个用例） |
+| `xqm_ipc` | critical | 网关文件 IPC、持久防重、真实 HTTP 与主程序记账闭环 |
 | `qmt_ipc_fallback` | high | 大QMT文件IPC降级通道（客户端/执行器/集成） |
 | `qmt_rpc` | high | 大QMT RPC 交易后端（契约兼容、只读门禁、回调/委托映射） |
 | `simulation_trading_e2e` | critical | 模拟交易模式端到端（核心链路/Web下单/策略四分支/模式切换） |
@@ -993,9 +1004,9 @@ thread_monitor.get_status()
 | `grid_pause_after_full_exit` | critical | 全仓止盈或止损成交后的同股网格暂停 |
 | `positions_cache` | critical | 持仓缓存失效、版本触发与假空窗口防护 |
 | `settlement_export` | critical | 交割单、快照、净值、手续费及券商导入导出 |
-| `fast` | critical | 快速验证子集（当前配置 60 次模块执行、1546 次用例执行） |
+| `fast` | critical | 快速验证子集（当前配置 61 个模块、1567 项用例） |
 
-**测试统计（当前配置）**：2026-12-10 使用 Anaconda `python39`，在样例账号、模拟模式的隔离源码副本执行 `--all-with-fast`：**39 组、185 次模块执行、4310 次用例执行全部通过，0 失败、0 错误、0 跳过、0 模块加载失败，成功率 100%**，累计耗时 1333.09 秒。次数包含 fast 与专项组的重复覆盖，不等同于唯一用例数或源代码行覆盖率。
+**测试统计（v3.9.9）**：2026-12-12 使用 Python 3.9.23，在样例账号、模拟模式的隔离源码副本执行 `test/run_ipc_audit.py --all-regression`：**40 组、140 个唯一模块、3072 项用例全部通过，0 失败、0 错误、0 跳过、0 模块加载失败，成功率 100%**，耗时 1537.617 秒。分组重复模块去重执行，不与历史重复覆盖次数或源代码行覆盖率混淆。详见[发布报告](docs/plans/release_v3.9.9_report_20261212.md)。
 
 ### 编写新测试的规范
 

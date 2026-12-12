@@ -1,5 +1,24 @@
 # 架构说明
 
+## 网关文件 IPC 后端（v3.9.9）
+
+```mermaid
+flowchart LR
+    C[miniQMT / HTTP 调用方] --> G[XtQuantManager]
+    G --> N[原生 xttrader 账号]
+    G --> I[XtQuantIpcAccount]
+    I --> R[本地请求台账]
+    I --> F[账号独立 IPC 文件]
+    F --> Q[大 QMT 模型交易执行器]
+    Q --> B[柜台回报]
+    B --> F
+```
+
+主程序选择 HTTP 通道，网关按账号 backend 选择原生或文件 IPC。互斥开关只负责主程序路由，不能同时开启 HTTP 与本机 IPC。
+IPC 根目录按实例传入；请求台账保留稳定 request_id 和未知结果，终态依赖柜台回报。HTTP 客户端轮询投递真实分笔，主程序继续按真实成交身份记账。
+内嵌网关不另启自动策略，由主程序负责；独立网关按配置启用自己的监控。
+控制台服务管理页 [x]/[y]/[z] 提供停机配置、只读诊断与回执核对，通道总控 [7] 选择 HTTP。部署见 [网关 IPC 指南](../xqm/guides/file-ipc.md)。
+
 ## 核心设计原则
 
 ### 信号检测与执行分离（最重要）

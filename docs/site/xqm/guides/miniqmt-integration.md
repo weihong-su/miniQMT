@@ -9,7 +9,7 @@ ENABLE_XTQUANT_MANAGER=true
 XTQUANT_MANAGER_URL=http://127.0.0.1:8888
 ```
 
-系统环境变量优先于 `.env`，未设置时使用 `config.py` 中的默认值 `False`。此开关与 IPC/RPC 交易后端互斥；仅使用 web2.0 页面不需要开启。代理访问令牌通过 `config.py` 的 `XTQUANT_MANAGER_TOKEN` 配置。
+系统环境变量优先于 `.env`，未设置时使用 `config.py` 中的默认值 `False`。此开关与 IPC/RPC 交易后端互斥；仅使用 web2.0 页面不需要开启。客户端令牌依次读取 `XTQUANT_MANAGER_TOKEN`、`XQM_API_TOKEN`、`QMT_API_TOKEN` 环境变量。
 
 ## 行为对比
 
@@ -18,7 +18,7 @@ XTQUANT_MANAGER_URL=http://127.0.0.1:8888
 | 交易接口 | 直接调用 `easy_qmt_trader` | 通过 `XtQuantClient` HTTP |
 | 行情接口 | 直接调用 `xtquant.xtdata` | 通过 `XtDataAdapter` HTTP |
 | 服务启动 | 无额外进程 | 自动启动 HTTP 服务 |
-| `register_trade_callback` | 实时触发 | no-op |
+| `register_trade_callback` | 实时触发 | IPC 账号通过 HTTP 轮询投递真实分笔；原生账号保留既有行为 |
 | `pending_orders` 同步 | 实时 | 约 3 秒后持仓轮询更新 |
 
 `ENABLE_XTQUANT_MANAGER=True` 时，miniQMT 主程序会在模块初始化前尝试启动本机 `:8888` HTTP 网关，并让 `position_manager` 使用 `XtQuantClient`、`data_manager` 使用 `XtDataAdapter`。通过启动器选择 web2.0 模式时，由 xtquant_manager 托管 web2.0 静态文件和兼容 API；主进程仍启动仅绑定 `127.0.0.1` 的 Flask，供网关反向读取运行时开关。只有该账号的 Flask 端口已被占用时，启动器才为子进程设置 `QMT_NO_FLASK=1` 跳过 Flask，避免端口冲突。端口占用不保证已有服务可用；网关无法读取 Flask 时将相关开关显示为“未知”。

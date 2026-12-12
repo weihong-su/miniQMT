@@ -75,7 +75,7 @@ _LOG_LOCK = threading.Lock()
 _EXPORT_LOCK = threading.Lock()
 _EXPORT_STATE = {}
 _EXECUTOR_STARTED_AT = datetime.now().isoformat()
-_EXECUTOR_VERSION = "2026.12.02.1"
+_EXECUTOR_VERSION = "2026.12.12.1"
 
 
 def _rotate_log(path):
@@ -548,6 +548,8 @@ def write_done(dirs, processing_path, order, status, msg,
     result = {
         "version": "1.0",
         "order_id": order["order_id"],
+        "account_id": order.get("account_id"),
+        "request_id": order.get("request_id"),
         "orig_timestamp": order.get("timestamp", ""),
         "exec_timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:23],
         "status": status,
@@ -620,7 +622,7 @@ def _cancel_xt_order(trader, account_obj, account_id, order_id):
             if account_arg is None:
                 continue
             ok, ret, err = _call_with_timeout(method, (account_arg, order_id), XT_QUERY_TIMEOUT_SEC)
-            if ok:
+            if ok and (ret is None or ret is True or (not isinstance(ret, bool) and ret == 0)):
                 return True, ret, "%s/%s" % (method_name, label)
             last_err = "%s/%s %s" % (method_name, label, err)
     return False, None, last_err
@@ -679,6 +681,8 @@ def _ensure_heartbeat_thread(acc):
 
 
 def _order_result_from_status(status, traded_price, traded_vol, terminal_only=False):
+    if status == ORDER_ALL_TRADED and (traded_vol <= 0 or not math.isfinite(traded_price) or traded_price <= 0):
+        return None
     if status == ORDER_ALL_TRADED:
         return {"status": "filled", "price": traded_price, "vol": traded_vol}
     if status == ORDER_PART_TRADED_CANCELED:
@@ -968,16 +972,33 @@ def process_one_order(acc, filepath):
     trader = None
     try:
         processing_path = os.path.join(dirs["processing"], filename)
-        shutil.move(filepath, processing_path)
-        try: os.utime(processing_path, None)
+        order = _load_json(filepath)
+        previous = [processing_path, os.path.join(dirs["done"], filename),
+                    os.path.join(acc["dir"], "orders", "done_archive", filename)]
+        if any(os.path.exists(path) for path in previous):
+            try: os.remove(filepath)
+            except OSError: pass
+            log("[%s] duplicate request ignored: %s" % (account_id, filename))
+            return
+        try:
+            descriptor = os.open(processing_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+            os.close(descriptor)
+        except FileExistsError:
+            return
+        try: os.remove(filepath)
         except OSError: pass
-        order = _load_json(processing_path)
-        if not order:
+        if isinstance(order, dict):
+            _atomic_write_json(processing_path, order)
+        if not isinstance(order, dict) or not order:
             order = {"order_id": os.path.splitext(filename)[0].replace("ord_", ""),
                      "volume": 0}
             log("[%s] invalid order json %s, write error" % (account_id, filename))
             write_done(dirs, processing_path, order, "error", "invalid order json")
             return
+        if order.get("account_id") and str(order["account_id"]) != str(account_id):
+            write_done(dirs, processing_path, order, "error", "account mismatch", account_id=account_id)
+            return
+        order["account_id"] = account_id
         if not _order_secret_valid(acc, order):
             log("[%s] invalid order secret %s, write error" % (account_id, filename))
             write_done(dirs, processing_path, order, "error", "invalid order secret")
@@ -1009,13 +1030,19 @@ def process_one_order(acc, filepath):
             price_type, price = LATEST_PRICE, 0
         else:
             price_type, price = FIX_PRICE, order["price"]
+        order["xt_submission"] = {"marker": "ipc:%s" % oid, "phase": "submitting",
+                                  "submitted_at": time.time()}
+        _atomic_write_json(processing_path, order)
         ok, seq, err = _call_with_timeout(
             trader.order_stock,
             (account_arg, order["stock_code"], xt_action, order["volume"],
-             price_type, price, order.get("strategy", ""), order.get("remark", "")),
+             price_type, price, order.get("strategy", ""), order["xt_submission"]["marker"]),
             XT_QUERY_TIMEOUT_SEC)
         if not ok:
-            write_done(dirs, processing_path, order, "rejected", "order_stock failed: %s" % err)
+            order["xt_submission"]["phase"] = "unknown"
+            _atomic_write_json(processing_path, order)
+            write_done(dirs, processing_path, order, "submitted", "submission unknown: %s" % err,
+                       keep_processing=True)
             return
         try:
             if int(seq) <= 0:
@@ -1025,6 +1052,8 @@ def process_one_order(acc, filepath):
             if not str(seq).strip():
                 write_done(dirs, processing_path, order, "rejected", "order_stock returned empty seq")
                 return
+        order["xt_submission"].update(seq=seq, phase="accepted")
+        _atomic_write_json(processing_path, order)
         log("[%s] order seq=%s" % (account_id, seq))
         timeout = order.get("timeout_sec", 30)
         deadline = time.time() + timeout
@@ -1056,19 +1085,24 @@ def process_one_order(acc, filepath):
             _cancel_xt_order(trader, account_obj, account_id, seq)
             current_result, _ = _query_xt_order_result(
                 trader, account_obj, account_id, seq, terminal_only=True)
-            if current_result and current_result.get("vol", 0) > 0:
+            if current_result:
                 result = current_result
             elif last_partial and last_partial.get("vol", 0) > 0:
                 result = last_partial
             else:
-                result = {"status": "cancelled_timeout", "price": 0, "vol": 0}
-            log("[%s] order %s timeout(%ss) cancelled" % (account_id, oid, timeout))
+                result = {"status": "pending", "price": 0, "vol": 0}
+            log("[%s] order %s timeout(%ss); cancel requested, broker status=%s" % (account_id, oid, timeout, result["status"]))
         write_done(dirs, processing_path, order, result["status"],
                    "price=%s, vol=%s" % (result["price"], result["vol"]),
-                   filled_price=result["price"], filled_vol=result["vol"])
+                   filled_price=result["price"], filled_vol=result["vol"],
+                   keep_processing=result["status"] in ("pending", "partial", "submitted"))
     except Exception as e:
         log("[%s] error: %s\n%s" % (account_id, e, traceback.format_exc()))
-        if order and not order.get("native"):
+        if isinstance(order, dict) and order.get("xt_submission"):
+            order["xt_submission"]["phase"] = "unknown"
+            _atomic_write_json(processing_path, order)
+            write_done(dirs, processing_path, order, "submitted", str(e), keep_processing=True)
+        elif isinstance(order, dict) and order and not order.get("native"):
             write_done(dirs, processing_path, order, "error", str(e))
     finally:
         try:
@@ -1089,7 +1123,7 @@ def recover_leftovers(acc):
         try:
             if now - os.path.getmtime(fp) < PROCESSING_STALE_SEC: continue
             order = _load_json(fp) or {}
-            if order.get("native"):
+            if order.get("native") or order.get("xt_submission"):
                 continue
         except OSError: continue
         order.setdefault("order_id", os.path.splitext(fn)[0].replace("ord_", ""))
@@ -1224,12 +1258,63 @@ def _dump_context_info(ContextInfo):
             name, callable(globals().get(name)), _builtin_callable(name), ctx_ok))
 
 
+def _poll_xt_orders(acc):
+    for filename in os.listdir(acc["dirs"]["processing"]):
+        if not filename.endswith(".json"):
+            continue
+        path = os.path.join(acc["dirs"]["processing"], filename)
+        order = _load_json(path)
+        if not isinstance(order, dict) or not order.get("xt_submission") or order.get("native"):
+            continue
+        if callable(_get_vba_reader()) and _CONTEXT_INFO.get("obj") is not None:
+            state = order["xt_submission"]
+            order["native"] = {"marker": state["marker"], "submitted_at": state["submitted_at"]}
+            _atomic_write_json(path, order)
+            continue
+        trader = None
+        try:
+            trader = _try_connect_xttrader(acc["qmt_path"])
+            if trader is None:
+                continue
+            account_obj, _ = _make_stock_account(acc)
+            state = order["xt_submission"]
+            seq = state.get("seq")
+            if seq is None:
+                ok, rows, _ = _call_account_method(trader, "query_stock_orders", account_obj, acc["account_id"])
+                matches = [row for row in (rows or []) if ok
+                           and str(_first_attr(row, ["order_remark"], "")) == state["marker"]
+                           and str(_first_attr(row, ["account_id"], acc["account_id"])) == str(acc["account_id"])
+                           and _canonical_stock(_first_attr(row, ["stock_code"], "")) == _canonical_stock(order["stock_code"])
+                           and _as_int(_first_attr(row, ["order_volume"], 0)) == int(order["volume"])
+                           and _as_int(_first_attr(row, ["order_type"], 0)) == (STOCK_BUY if order["action"] == "buy" else STOCK_SELL)]
+                unique = {_first_attr(row, ["order_id"], None) for row in matches}
+                if len(unique) != 1 or None in unique:
+                    continue
+                seq = state["seq"] = next(iter(unique))
+                _atomic_write_json(path, order)
+            result, _ = _query_xt_order_result(trader, account_obj, acc["account_id"], seq)
+            if result is None:
+                continue
+            terminal = result["status"] in ("filled", "partial_cancelled", "cancelled", "rejected")
+            write_done(acc["dirs"], path, order, result["status"], "readonly reconciliation",
+                       result["price"], result["vol"], keep_processing=not terminal)
+        except Exception as error:
+            log("[%s] xt order reconciliation failed: %s" % (acc["account_id"], str(error)[:120]))
+        finally:
+            try:
+                if trader is not None and hasattr(trader, "stop"):
+                    trader.stop()
+            except Exception:
+                pass
+
+
 def handle_account(acc):
     """Heartbeat, leftovers, pending orders, account snapshot."""
     dirs = acc["dirs"]
     _ensure_heartbeat_thread(acc)
     _write_heartbeat(acc)
     recover_leftovers(acc)
+    _poll_xt_orders(acc)
     if callable(_get_vba_reader()) and _CONTEXT_INFO.get("obj") is not None:
         _poll_native_orders(acc)
         write_quotes(acc)

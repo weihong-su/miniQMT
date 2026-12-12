@@ -59,6 +59,11 @@ class TestMainPage(unittest.TestCase):
 
 
 class TestSubPageNavigation(unittest.TestCase):
+    def test_services_page_contains_gateway_ipc_commands(self):
+        out = run_menu(['2', 'b', 'q'])
+        for token in ('[x] 网关账号后端配置', '[y] 网关文件 IPC 诊断', '[z] 原 request_id 回执查询'):
+            self.assertIn(token, out)
+
     def test_env_page(self):
         out = run_menu(['1', 'b', 'q'])
         self.assertIn('总控制台 · 环境与部署', out)

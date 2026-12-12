@@ -16,7 +16,7 @@
 
 ## 📖 项目简介
 
-**当前版本：v3.9.8（2026-12-03）**。本版完善网格 LIFO 资金占用一致性、大 QMT 执行器退避、IPC 单股停顿健康隔离与心跳独立展示、盘前快照等待、部署环境校验及 Agent 技能集，详见 [变更日志](CHANGELOG.md#398---2026-12-03)。
+**当前版本：v3.9.9（2026-12-12）**。本版接通 XtQuantManager 大 QMT 文件 IPC 后端，补齐持久防重、HTTP 回报与控制台配置/诊断/回执命令，详见 [变更日志](CHANGELOG.md#399---2026-12-12)。
 
 miniQMT 是一个专为A股市场设计的**无人值守量化交易系统**,集成了自动化交易策略执行、智能持仓管理、动态止盈止损等功能。系统采用双层存储架构和线程自愈机制,可7x24小时稳定运行。
 
@@ -150,9 +150,23 @@ python scripts/_launcher.py menu  # 等效命令
 | 部署/环境 | `[1]`-`[4]` | 检查环境、安装依赖、校验配置、拉取代码 |
 | 交易进程 | `[7]`-`[9]` | 启动所有/指定账号，支持实盘/模拟和 web1.0/web2.0 选择 |
 | 停止 | `[a]`-`[c]` | 优雅停止/强制停止账号进程 |
-| XtQuantManager | `[d]`-`[i]` | 启动、停止、状态、打开 UI、重启、查看日志 |
+| XtQuantManager | `[d]`-`[i]`、`[x]`-`[z]` | 启停/状态/UI/日志；账号后端配置、IPC 只读诊断、原请求回执 |
 | 自动买入 | `[j]`-`[m]`、`[v]`、`[w]` | 实盘/模拟启停；`[w]` 配置尾盘策略、预热、状态、日志及无人值守恢复 |
-| 数据源/通道 | `[n]`-`[p]` | Tushare、文件 IPC、XtTrader 通道总控（直连/IPC/RPC） |
+| 数据源/通道 | `[n]`-`[p]` | Tushare、文件 IPC、XtTrader 通道总控（直连/HTTP 网关/IPC/RPC） |
+
+
+网关 IPC 控制命令（命令行默认预览，停机后才应用配置）：
+
+```powershell
+.\miniqmt.bat --version
+.\miniqmt.bat xqm-backend --account SIM_ACCOUNT --backend ipc --ipc-root C:\QuantIPC
+.\miniqmt.bat xqm-backend --account SIM_ACCOUNT --backend ipc --ipc-root C:\QuantIPC --apply
+.\miniqmt.bat xqm-ipc-status --account SIM_ACCOUNT
+.\miniqmt.bat xqm-request --account SIM_ACCOUNT --request-id ORIGINAL_REQUEST_ID
+```
+
+服务管理页的 [x]/[y]/[z] 分别提供上述三个入口。[p] → [7] 选择 HTTP 网关；账号 backend=ipc 是服务端选择，不同时开启主程序的两个交易通道。
+应用配置前停止网关和账号主程序，并在原配置下查询、核对在途/未知请求。诊断和回执命令只读，不发单、不重发。详见 [网关 IPC 部署指南](docs/site/xqm/guides/file-ipc.md)。
 
 也保留旧的 `launcher.bat`（配合 `launcher.ini`）用于直接拉起 `main.py`：
 

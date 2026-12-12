@@ -105,7 +105,9 @@ class TestTraderCallback(TestBase):
 
     def setUp(self):
         super().setUp()
-        self.pm = PositionManager()
+        # 回调用例自行驱动状态，避免构造时启动无关的同步任务。
+        with patch.object(PositionManager, "start_sync_thread"):
+            self.pm = PositionManager()
         self.pm.stop_sync_thread()
         self._ensure_memory_schema()
         cursor = self.pm.memory_conn.cursor()

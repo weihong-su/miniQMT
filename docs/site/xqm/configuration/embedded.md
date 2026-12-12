@@ -30,8 +30,16 @@ ENABLE_XTQUANT_MANAGER = True    →   通过 XtQuantClient / XtDataAdapter HTTP
 
 | 功能 | `= False`（直连） | `= True`（HTTP 代理） |
 |------|------|------|
-| `register_trade_callback` | 正常触发 | no-op（回调不触发） |
-| `_on_trade_callback` | 实时触发 | 不触发 |
+| `register_trade_callback` | 正常触发 | IPC 账号通过 HTTP 轮询触发真实分笔回报 |
+| `_on_trade_callback` | 实时触发 | IPC 账号按回报轮询间隔触发 |
 | `pending_orders` 同步 | 实时 | 下次持仓轮询（约 3 秒）自动同步 |
 
 核心交易功能不受影响。
+
+
+## 文件 IPC 账号
+
+内嵌启动会透传 account_config.json 的 backend 和 ipc_root 字段；IPC 账号可省略 qmt_path。
+客户端保持 ENABLE_XTQUANT_MANAGER=true；不要同时开启主程序的文件 IPC 开关。
+内嵌网关只提供交易与查询，由主程序负责策略；网关自身的自动止盈止损关闭。
+配置和恢复说明见 [大 QMT 文件 IPC 接入](../guides/file-ipc.md)。

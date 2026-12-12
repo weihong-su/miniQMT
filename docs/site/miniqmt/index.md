@@ -2,7 +2,7 @@
 
 基于迅投 QMT API 的**无人值守量化交易系统**，集成自动化交易策略执行、智能持仓管理、动态止盈止损和网格交易。
 
-当前发布版本：**v3.9.8（2026-12-03）**；主分支新增尾盘共振和[自动买入常驻恢复](autobuy.md#unattended-runtime)，记录于 Unreleased。主要变更见[版本日志](../changelog.md)，IPC 部署见[文件 IPC](qmt-ipc-fallback.md)，长期运行维护见[无人值守运行](unattended.md#runtime-retention)。
+当前发布版本：**v3.9.9（2026-12-12）**。主要变更见[版本日志](../changelog.md)，HTTP 网关接入见[网关 IPC](../xqm/guides/file-ipc.md)，长期运行维护见[无人值守运行](unattended.md#runtime-retention)。
 
 ## 核心特性
 
@@ -14,7 +14,7 @@
 - **Web API 统一鉴权** — web1.0 配置 `QMT_API_TOKEN` 后所有 `/api/*`（含 GET/SSE）需 Token，公网模式可 fail-closed
 - **自动买入模块** — 候选池与尾盘共振选股，定时预热、持久化防重、心跳和恢复控制，复用 Flask 自动买入校验
 - **Web 监控界面** — 实时持仓、资产、日志查看，端口 5000
-- **交易通道四选一** — 默认 xttrader 直连，控制台可切换直连/IPC/RPC
+- **交易通道四选一** — 默认 xttrader 直连，控制台可切换直连/HTTP 网关/IPC/RPC
 - **行情源健康评分** — 内存观察 xtdata/Mootdx 成功率、延迟、新鲜度，作为数据质量门禁
 - **交割单数据管道** — 归因所需字段在成交当下落库（交易所成交时间、手续费来源、持仓快照、每日净值），导出只读；支持券商对账单导入回填历史成交时间
 

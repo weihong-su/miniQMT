@@ -15,6 +15,11 @@ REM     2. Preferred local Anaconda python39 environment
 REM     3. launcher.ini ENV_TYPE/UV_VENV_DIR or CONDA_ENV
 REM     4. Project .venv / venv
 REM     5. python in PATH
+REM
+REM   Gateway commands (same CLI as scripts\_launcher.py):
+REM     xqm-backend --account ID --backend ipc --ipc-root C:\QuantIPC
+REM     xqm-ipc-status --account ID
+REM     xqm-request --account ID --request-id REQUEST_ID
 REM ================================================================
 
 set "WORK_DIR=%~dp0"
@@ -63,6 +68,8 @@ if not defined PYTHON_EXE (
     exit /b 1
 )
 
+if not "%~1"=="" goto RunLauncher
+
 if not exist "%WORK_DIR%\account_config.json" (
     echo [WARN] account_config.json missing in %WORK_DIR%
     echo You can still use the menu to check environment and install deps,
@@ -71,6 +78,7 @@ if not exist "%WORK_DIR%\account_config.json" (
     pause
 )
 
+:RunLauncher
 if "%~1"=="" (
     "%PYTHON_EXE%" "%LAUNCHER%" menu
 ) else (

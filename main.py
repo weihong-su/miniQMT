@@ -294,6 +294,7 @@ def _start_xtquant_manager_server():
             port=xqm_port,
             api_token=getattr(config, "XTQUANT_MANAGER_TOKEN", ""),
             rate_limit=getattr(config, "XTQUANT_MANAGER_RATE_LIMIT", 600),
+            enable_stop_profit=False,  # 内嵌网关由主程序负责策略，避免两个引擎同时卖出
         )
         server = XtQuantServer(config=srv_cfg)
         server.start(blocking=False)
@@ -309,7 +310,9 @@ def _start_xtquant_manager_server():
             try:
                 ok = manager.register_account(AccountConfig(
                     account_id=acc_id,
-                    qmt_path=acfg.get("qmt_path", config.QMT_PATH),
+                    qmt_path=acfg.get("qmt_path", "" if acfg.get("backend") == "ipc" else config.QMT_PATH),
+                    backend=acfg.get("backend", "xttrader"),
+                    ipc_root=acfg.get("ipc_root"),
                     account_type=acfg.get("account_type", "STOCK"),
                 ))
                 if ok:

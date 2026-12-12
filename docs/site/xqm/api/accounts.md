@@ -13,7 +13,9 @@ X-API-Token: <token>
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
 | `account_id` | string | 是 | QMT 交易账号 |
-| `qmt_path` | string | 是 | `userdata_mini` 路径 |
+| `backend` | string | 否 | `xttrader`（默认）或 `ipc` |
+| `ipc_root` | string | 否 | 文件 IPC 根目录，省略时使用服务端配置 |
+| `qmt_path` | string | 原生后端必填 | IPC 后端可省略 |
 | `account_type` | string | 否 | `STOCK`（默认）/ `FUTURE` |
 | `call_timeout` | float | 否 | 单次调用超时，默认 `3.0`s |
 | `reconnect_interval` | float | 否 | 重连等待起点，默认 `60.0`s |
@@ -44,7 +46,7 @@ X-API-Token: <token>
 ```
 
 !!! note "幂等行为"
-    账号已存在时重复注册同样返回 `201`，不报错。`connected` 反映当前连接状态。
+    同后端重新注册返回 `201`，`connected` 反映当前账号连接状态。存在在途/未知请求时，切换后端或 IPC 目录返回 `409`；注册成功不代表柜台已就绪。
 
 ---
 
@@ -112,7 +114,11 @@ X-API-Token: <token>
 
 | 字段 | 说明 |
 |------|------|
-| `connected` | 是否已连接 |
+| `backend` | 账号后端：xttrader 或 ipc |
+| `connected` | 账号是否就绪；IPC 检查心跳与有效账户快照 |
+| `readiness` | IPC 心跳、账户、行情与生产端诊断 |
+| `ready` / `trading_ready` | 文件就绪与所观察报价的可交易状态；自动策略仍核验单股时间 |
+| `capabilities` | 历史、证券详情、请求台账等能力 |
 | `reconnecting` | 是否正在重连中 |
 | `reconnect_attempts` | 当前累计重连次数 |
 | `last_ping_ok_time` | 上次 ping 成功的 Unix 时间戳 |

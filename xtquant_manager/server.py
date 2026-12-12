@@ -11,11 +11,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.security import APIKeyHeader
+from starlette.concurrency import run_in_threadpool
 
 from .exceptions import (
     AccountNotFoundError,
     XtQuantCallError,
     XtQuantTimeoutError,
+    XtQuantDataUnavailableError,
+    XtQuantOrderUnknownError,
 )
 from .manager import XtQuantManager
 from .models import (
@@ -69,6 +72,22 @@ def create_app(security_config: Optional[SecurityConfig] = None) -> FastAPI:
         description="miniQMT xtquant 接口统一管理层",
         version="1.0.0",
     )
+
+    @app.exception_handler(XtQuantDataUnavailableError)
+    async def data_unavailable(request, error):
+        return JSONResponse(status_code=503, content={
+            "success": False, "data": None, "error": str(error), "error_code": "DATA_UNAVAILABLE"})
+
+    @app.exception_handler(XtQuantOrderUnknownError)
+    async def order_unknown(request, error):
+        return JSONResponse(status_code=503, content={
+            "success": False, "error": str(error), "error_code": "ORDER_UNKNOWN",
+            "data": {"request_id": error.request_id, "order_id": error.order_id, "status": "unknown"}})
+
+    @app.exception_handler(ValueError)
+    async def conflicting_request(request, error):
+        return JSONResponse(status_code=409, content={
+            "success": False, "data": None, "error": str(error), "error_code": "REQUEST_CONFLICT"})
 
     # 注册安全中间件
     from .security import create_security_middleware
@@ -238,13 +257,15 @@ def _register_routes(app: FastAPI, security_config: SecurityConfig):
         config = AccountConfig(
             account_id=req.account_id,
             qmt_path=req.qmt_path,
+            backend=req.backend,
+            ipc_root=req.ipc_root,
             account_type=req.account_type,
             session_id=req.session_id,
             call_timeout=req.call_timeout,
             reconnect_base_wait=req.reconnect_interval,
             max_reconnect_attempts=req.max_reconnect_attempts,
         )
-        connected = manager.register_account(config)
+        connected = await run_in_threadpool(manager.register_account, config)
         return ApiResponse(
             success=True,
             data={
@@ -318,7 +339,7 @@ def _register_routes(app: FastAPI, security_config: SecurityConfig):
     ):
         """下单"""
         try:
-            order_id = manager.order_stock(
+            order_id = await run_in_threadpool(manager.order_stock,
                 account_id=account_id,
                 stock_code=req.stock_code,
                 order_type=req.order_type,
@@ -327,10 +348,13 @@ def _register_routes(app: FastAPI, security_config: SecurityConfig):
                 price=req.price,
                 strategy_name=req.strategy_name,
                 order_remark=req.order_remark,
+                request_id=req.request_id,
             )
             if order_id < 0:
                 return ApiResponse(success=False, error="下单失败，请检查账号状态")
-            return ApiResponse(success=True, data={"order_id": order_id})
+            account = manager.get_account(account_id)
+            receipt = account.get_request(req.request_id) if req.request_id and hasattr(account, 'get_request') else None
+            return ApiResponse(success=True, data={"order_id": order_id, **({"request_id": req.request_id, "status": receipt['status']} if receipt else {})})
         except AccountNotFoundError:
             raise HTTPException(status_code=404, detail=f"账号不存在: {account_id}")
 
@@ -347,8 +371,9 @@ def _register_routes(app: FastAPI, security_config: SecurityConfig):
     ):
         """撤单"""
         try:
-            result = manager.cancel_order(account_id, order_id)
-            return ApiResponse(success=True, data={"result": result, "order_id": order_id})
+            result = await run_in_threadpool(manager.cancel_order, account_id, order_id)
+            return ApiResponse(success=result == 0, data={"result": result, "order_id": order_id},
+                               error=None if result == 0 else "撤单指令未发布")
         except AccountNotFoundError:
             raise HTTPException(status_code=404, detail=f"账号不存在: {account_id}")
 
@@ -364,7 +389,7 @@ def _register_routes(app: FastAPI, security_config: SecurityConfig):
     ):
         """查询持仓"""
         try:
-            positions = manager.query_positions(account_id)
+            positions = await run_in_threadpool(manager.query_positions, account_id)
             return ApiResponse(success=True, data={"positions": positions})
         except AccountNotFoundError:
             raise HTTPException(status_code=404, detail=f"账号不存在: {account_id}")
@@ -381,7 +406,7 @@ def _register_routes(app: FastAPI, security_config: SecurityConfig):
     ):
         """查询账户资产"""
         try:
-            asset = manager.query_asset(account_id)
+            asset = await run_in_threadpool(manager.query_asset, account_id)
             return ApiResponse(success=True, data=asset)
         except AccountNotFoundError:
             raise HTTPException(status_code=404, detail=f"账号不存在: {account_id}")
@@ -398,7 +423,7 @@ def _register_routes(app: FastAPI, security_config: SecurityConfig):
     ):
         """查询当日委托"""
         try:
-            orders = manager.query_orders(account_id)
+            orders = await run_in_threadpool(manager.query_orders, account_id)
             return ApiResponse(success=True, data={"orders": orders})
         except AccountNotFoundError:
             raise HTTPException(status_code=404, detail=f"账号不存在: {account_id}")
@@ -415,7 +440,7 @@ def _register_routes(app: FastAPI, security_config: SecurityConfig):
     ):
         """查询当日成交"""
         try:
-            trades = manager.query_trades(account_id)
+            trades = await run_in_threadpool(manager.query_trades, account_id)
             return ApiResponse(success=True, data={"trades": trades})
         except AccountNotFoundError:
             raise HTTPException(status_code=404, detail=f"账号不存在: {account_id}")
@@ -423,6 +448,32 @@ def _register_routes(app: FastAPI, security_config: SecurityConfig):
     # ------------------------------------------------------------------
     # 行情操作
     # ------------------------------------------------------------------
+
+    @app.get("/api/v1/accounts/{account_id}/requests/{request_id}", response_model=ApiResponse)
+    async def get_request_receipt(account_id: str, request_id: str,
+                                  _: str = Depends(verify_token),
+                                  manager: XtQuantManager = Depends(_get_manager)):
+        try:
+            account = manager.get_account(account_id)
+        except AccountNotFoundError:
+            raise HTTPException(status_code=404, detail="账号不存在")
+        if not hasattr(account, "get_request"):
+            raise HTTPException(status_code=501, detail="当前后端不支持请求回执")
+        receipt = await run_in_threadpool(account.get_request, request_id)
+        if receipt is None:
+            return JSONResponse(status_code=404, content={"success": False,
+                "error_code": "REQUEST_NOT_FOUND", "error": "请求尚未被网关登记", "data": None})
+        return ApiResponse(success=True, data=receipt)
+
+    @app.get("/api/v1/market/instrument", response_model=ApiResponse)
+    async def instrument_detail(account_id: str, stock_code: str,
+                                _: str = Depends(verify_token),
+                                manager: XtQuantManager = Depends(_get_manager)):
+        try:
+            detail = await run_in_threadpool(manager.get_instrument_detail, account_id, stock_code)
+            return ApiResponse(success=True, data=detail)
+        except AccountNotFoundError:
+            raise HTTPException(status_code=404, detail="账号不存在")
 
     @app.get(
         "/api/v1/market/tick",
@@ -438,8 +489,14 @@ def _register_routes(app: FastAPI, security_config: SecurityConfig):
         """获取全推行情"""
         try:
             codes = [c.strip() for c in stock_codes.split(",") if c.strip()]
-            tick_data = manager.get_full_tick(account_id, codes)
-            return ApiResponse(success=True, data=tick_data)
+            def read_tick():
+                ticks = manager.get_full_tick(account_id, codes)
+                account = manager.get_account(account_id)
+                metadata = ({"quote_status": {code: account.get_quote_status(code) for code in codes}}
+                            if account.config.backend == "ipc" else None)
+                return ticks, metadata
+            tick_data, metadata = await run_in_threadpool(read_tick)
+            return ApiResponse(success=True, data=tick_data, meta=metadata)
         except AccountNotFoundError:
             raise HTTPException(status_code=404, detail=f"账号不存在: {account_id}")
 
@@ -459,6 +516,8 @@ def _register_routes(app: FastAPI, security_config: SecurityConfig):
     ):
         """获取历史行情"""
         try:
+            if manager.get_account(account_id).config.backend == "ipc":
+                raise HTTPException(status_code=501, detail="IPC 不提供原生历史行情，请使用统一历史数据源")
             data = manager.get_market_data_ex(
                 account_id=account_id,
                 fields=[],
@@ -483,6 +542,8 @@ def _register_routes(app: FastAPI, security_config: SecurityConfig):
     ):
         """下载历史数据到本地"""
         try:
+            if manager.get_account(req.account_id).config.backend == "ipc":
+                raise HTTPException(status_code=501, detail="IPC 不提供原生历史下载")
             success = manager.download_history_data(
                 account_id=req.account_id,
                 stock_code=req.stock_code,
@@ -858,7 +919,7 @@ def _register_routes(app: FastAPI, security_config: SecurityConfig):
             return f"{code}.SZ"
         return code
 
-    def _enrich_positions_with_tick(positions: list, manager) -> None:
+    def _enrich_positions_with_tick(positions: list, manager, account_id=None) -> None:
         """批量获取全推行情，为每个持仓 dict 注入 _tick_change_pct。
         失败时字段为 0，不抛异常。"""
         # 持仓代码是 6 位裸码，get_full_tick 需带后缀，建立 裸码→后缀码 映射
@@ -870,7 +931,7 @@ def _register_routes(app: FastAPI, security_config: SecurityConfig):
         try:
             accounts = manager.list_accounts()
             if accounts:
-                tick = manager.get_full_tick(accounts[0], list(bare_to_xt.values())) or {}
+                tick = manager.get_full_tick(account_id or accounts[0], list(bare_to_xt.values())) or {}
         except Exception:
             pass
         for p in positions:
@@ -1148,7 +1209,7 @@ def _register_routes(app: FastAPI, security_config: SecurityConfig):
         try:
             raw = _get_manager().query_positions(aid)
             _inject_sqlite_meta(raw, aid)
-            _enrich_positions_with_tick(raw, _get_manager())
+            _enrich_positions_with_tick(raw, _get_manager(), aid)
             positions = [_map_position_to_flask(p) for p in raw]
             total_mv = sum(p["market_value"] for p in positions)
             total_profit = sum(p["profit_amount"] for p in positions)
@@ -1187,7 +1248,7 @@ def _register_routes(app: FastAPI, security_config: SecurityConfig):
         try:
             raw = _get_manager().query_positions(aid)
             _inject_sqlite_meta(raw, aid)
-            _enrich_positions_with_tick(raw, _get_manager())
+            _enrich_positions_with_tick(raw, _get_manager(), aid)
             positions = [_map_position_to_flask(p) for p in raw]
             return JSONResponse({
                 "status": "success",

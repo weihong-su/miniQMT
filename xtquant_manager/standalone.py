@@ -26,6 +26,7 @@ from .server_runner import XtQuantServer, XtQuantServerConfig
 from .manager import XtQuantManager
 from .account import AccountConfig
 from .watchdog import ServerWatchdog
+from .stop_profit import StopProfitConfig
 
 try:
     from logger import get_logger
@@ -115,6 +116,15 @@ class StandaloneApplication:
             ssl_keyfile=cfg.ssl_keyfile,
             health_check_interval=cfg.health_check_interval,
             reconnect_cooldown=cfg.reconnect_cooldown,
+            enable_stop_profit=cfg.enable_stop_profit,
+            stop_loss_ratio=cfg.stop_loss_ratio,
+            stop_profit_config=StopProfitConfig(
+                enabled=cfg.enable_stop_profit, stop_loss_ratio=cfg.stop_loss_ratio,
+                initial_take_profit_ratio=cfg.initial_take_profit_ratio,
+                initial_take_profit_pullback_ratio=cfg.initial_take_profit_pullback_ratio,
+                initial_take_profit_sell_ratio=cfg.initial_take_profit_sell_ratio,
+                monitor_interval=cfg.stop_profit_interval,
+                signal_dedup_seconds=cfg.stop_profit_dedup_seconds),
         )
 
     def _start_server(self) -> None:
@@ -173,6 +183,8 @@ class StandaloneApplication:
                     account_id=acfg.account_id,
                     qmt_path=acfg.qmt_path,
                     account_type=acfg.account_type,
+                    backend=acfg.backend,
+                    ipc_root=acfg.ipc_root,
                     call_timeout=acfg.call_timeout,
                     reconnect_base_wait=acfg.reconnect_base_wait,
                     max_reconnect_attempts=acfg.max_reconnect_attempts,

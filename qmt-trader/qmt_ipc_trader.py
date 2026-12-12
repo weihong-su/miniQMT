@@ -20,6 +20,7 @@ import os
 import json
 import time
 import random
+import secrets
 import math
 import threading
 from datetime import datetime
@@ -77,23 +78,9 @@ _IPC_STATUS_TO_QMT = {
 _STOCK_BUY = 23
 _STOCK_SELL = 24
 
-# 进程内 order_id 自增序号（保证纯整数且唯一）
-_order_seq = 0
-_order_seq_lock = threading.Lock()
-
-
 def _next_order_id():
-    """生成纯整数、进程内唯一的 order_id。
-
-    position_manager._query_order_status/_cancel_order 会对 order_id 做 int() 转换，
-    因此 IPC order_id 必须是纯数字，不能用字符串前缀格式。
-    """
-    global _order_seq
-    with _order_seq_lock:
-        _order_seq = (_order_seq + 1) % 10000
-    # 秒级时间戳后 8 位 * 10000 + 序号 → 纯整数，天级别内唯一
-    return (int(time.time()) % 100000000) * 10000 + _order_seq
-
+    """生成安全正整数；发布时另用文件独占创建消除进程间碰撞。"""
+    return secrets.randbits(getattr(config, 'QMT_IPC_ORDER_ID_BITS', 53)) or 1
 
 class _FakeAccount:
     """占位账号对象，兼容 easy_qmt_trader.acc（被当作参数传入 xt_trader 方法）。"""
@@ -152,7 +139,7 @@ class QmtIpcTrader:
     """
 
     def __init__(self, path=None, session_id=None, account=None, account_type='STOCK',
-                 is_slippage=True, slippage=0.01):
+                 is_slippage=True, slippage=None, ipc_root=None, ipc_secret=None):
         self.path = path
         self.session_id = session_id or random.randint(100000, 999999)
         if account is None and config is not None:
@@ -162,12 +149,15 @@ class QmtIpcTrader:
                 account = ''
         self.account = account or ''
         self.account_type = account_type
-        self.slippage = slippage if is_slippage else 0
+        self.slippage = (getattr(config, 'QMT_IPC_SLIPPAGE', 0.01) if slippage is None else slippage) if is_slippage else 0
 
         # 多账号隔离：每个账号使用 {QMT_IPC_ROOT}/{account_id}/ 独立子目录，
         # 天然支持 miniQMT 多账号（每账号一进程一实例，互不干扰）。
         # account 为空（异常情况）时回退根目录。
-        base_root = getattr(config, 'QMT_IPC_ROOT', r'C:\QuantIPC') if config else r'C:\QuantIPC'
+        if self.account and (str(self.account) in ('.', '..') or any(c in str(self.account) for c in '/\\:')):
+            raise ValueError('IPC 账号不能包含路径分隔符')
+        base_root = ipc_root if ipc_root is not None else (getattr(config, 'QMT_IPC_ROOT', r'C:\QuantIPC') if config else r'C:\QuantIPC')
+        self.ipc_secret = getattr(config, 'QMT_IPC_SECRET', '') if ipc_secret is None else ipc_secret
         self.ipc_base_root = base_root
         self.ipc_root = os.path.join(base_root, str(self.account)) if self.account else base_root
         self.order_timeout = getattr(config, 'QMT_IPC_ORDER_TIMEOUT', 30) if config else 30
@@ -213,7 +203,7 @@ class QmtIpcTrader:
 
     def _ensure_dirs(self):
         for d in [self._dir('orders', 'pending'), self._dir('orders', 'processing'),
-                  self._dir('orders', 'done'), self._dir('cancel'), self._dir('status')]:
+                  self._dir('orders', 'done'), self._dir('orders', 'claims'), self._dir('cancel'), self._dir('status')]:
             os.makedirs(d, exist_ok=True)
 
     def _write_ipc_config(self):
@@ -230,9 +220,8 @@ class QmtIpcTrader:
         existing['account_type'] = self.account_type
         existing['stocks'] = [self.adjust_stock(code) for code in getattr(config, 'STOCK_POOL', [])]
         existing['quote_interval'] = config.QMT_IPC_QUOTE_INTERVAL_SECONDS
-        ipc_secret = getattr(config, 'QMT_IPC_SECRET', '') if config else ''
-        if ipc_secret:
-            existing['ipc_secret'] = ipc_secret
+        if self.ipc_secret:
+            existing['ipc_secret'] = self.ipc_secret
         # qmt_path：保留用户已填的大QMT路径；未填时用策略端已知 path 作建议默认
         if not existing.get('qmt_path') and self.path:
             existing['qmt_path'] = self.path
@@ -320,7 +309,7 @@ class QmtIpcTrader:
         except IpcSnapshotUnavailable as exc:
             snapshot_time, snapshot_error = None, str(exc)
         return {
-            'readiness': QmtIpcDataAdapter(account=self.account).get_readiness(),
+            'readiness': QmtIpcDataAdapter(account=self.account, ipc_root=self.ipc_base_root).get_readiness(),
             'snapshot_available': snapshot_error is None,
             'snapshot_time': snapshot_time,
             'snapshot_error': snapshot_error,
@@ -344,8 +333,12 @@ class QmtIpcTrader:
         return result is not None
 
     def stop(self):
-        """停止成交回报轮询线程。"""
+        """停止轮询并有界等待，防止旧实例向新账号投递回报。"""
         self._poller_stop = True
+        self._connected = False
+        thread = self._poller_thread
+        if thread and thread is not threading.current_thread():
+            thread.join(getattr(config, 'QMT_IPC_STOP_TIMEOUT', 2.0))
 
     # ------------------------------------------------------------------
     # 回调注册 + 后台成交回报轮询线程
@@ -372,6 +365,8 @@ class QmtIpcTrader:
     def _start_deal_poller(self):
         """启动后台线程，轮询 done/ 目录，把新回执转成 callback。"""
         if self._poller_thread and self._poller_thread.is_alive():
+            if self._poller_stop:
+                raise RuntimeError('旧 IPC 回报线程尚未退出')
             return
         self._poller_stop = False
         self._poller_thread = threading.Thread(target=self._deal_poll_loop, daemon=True)
@@ -404,23 +399,65 @@ class QmtIpcTrader:
                         rec = self._read_json(os.path.join(done_dir, fname))
                         if not rec:
                             continue
-                        oid = rec.get('order_id')
-                        status = rec.get('status', '')
-
-                        # 委托状态回调（每个 order_id 每种状态触发一次）
-                        order_key = (str(oid), status)
-                        with self._cache_lock:
-                            unseen = order_key not in self._seen_orders
-                        if unseen and self._fire_order_callback(rec):
-                            with self._cache_lock:
-                                self._seen_orders.add(order_key)
-
-                        if status in ('filled', 'partial', 'partial_cancelled'):
-                            self._dispatch_deals(rec)
-                        self._trim_seen_cache()
+                        try:
+                            self._poll_receipt(rec)
+                        except Exception as e:
+                            logger.warning(f'IPC 回执无效，跳过文件 {fname}: {e}')
             except Exception as e:
                 logger.warning(f'成交回报轮询异常: {e}')
             time.sleep(interval)
+
+    def _poll_receipt(self, rec):
+        """逐文件校验及投递，异常不能中断其他委托。"""
+        if not isinstance(rec, dict) or not self._receipt_account_valid(rec):
+            return
+        oid = rec.get('order_id')
+        status = rec.get('status', '')
+
+        # 委托状态回调（每个 order_id 每种状态触发一次）
+        order_key = (str(oid), status)
+        with self._cache_lock:
+            unseen = order_key not in self._seen_orders
+        if unseen and self._fire_order_callback(rec):
+            with self._cache_lock:
+                self._seen_orders.add(order_key)
+
+        if status in ('filled', 'partial', 'partial_cancelled'):
+            self._dispatch_deals(rec)
+        self._trim_seen_cache()
+
+    def _receipt_account_valid(self, rec):
+        """不完整回执保留为未知，不能污染查询或被解释为已成交。"""
+        try:
+            if rec.get('account_id') and str(rec['account_id']) != str(self.account):
+                return False
+            oid = rec.get('order_id')
+            if isinstance(oid, bool) or not str(oid).isdigit() or int(oid) <= 0:
+                return False
+            filled = float(rec.get('filled_volume') or 0)
+            if rec.get('status') == 'filled' and filled <= 0:
+                return False
+            if not math.isfinite(filled) or filled < 0 or int(filled) != filled:
+                return False
+            fills = rec.get('deals')
+            if fills is not None:
+                if not isinstance(fills, list):
+                    return False
+                unique = {}
+                for deal in fills:
+                    trade_id = str(deal['trade_id'])
+                    if not trade_id or (trade_id in unique and unique[trade_id] != deal):
+                        return False
+                    volume, price = float(deal['volume']), float(deal['price'])
+                    amount = float(deal.get('amount', volume * price))
+                    if not math.isfinite(volume + price + amount) or min(volume, price, amount) <= 0 or int(volume) != volume:
+                        return False
+                    unique[trade_id] = deal
+                if sum(float(deal['volume']) for deal in unique.values()) != filled:
+                    return False
+            return True
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
 
     def _dispatch_deals(self, rec):
         """原生成交按真实编号投递；旧累计回执按金额差换算分笔价。"""
@@ -431,7 +468,9 @@ class QmtIpcTrader:
         fills = rec.get('deals')
         if isinstance(fills, list):
             with self._cache_lock:
-                pending = [deal for deal in fills if (key, str(deal['trade_id'])) not in self._seen_native_deals]
+                unique = {str(deal['trade_id']): deal for deal in fills}
+                pending = [deal for trade_id, deal in unique.items()
+                           if (key, trade_id) not in self._seen_native_deals]
                 self._seen_deals[key] = int(rec.get('filled_volume') or 0)
             for deal in pending:
                 if self._fire_trade_callback(rec, deal=deal):
@@ -502,16 +541,22 @@ class QmtIpcTrader:
     # 下单
     # ------------------------------------------------------------------
 
-    def _send_ipc_order(self, action, stock_code, volume, price, strategy_name='', order_remark='', price_type=None, wait_for_receipt=None):
+    def _send_ipc_order(self, action, stock_code, volume, price, strategy_name='', order_remark='', price_type=None, wait_for_receipt=None, order_id=None, request_id=None):
         """
         写 pending/ 下单文件 + 轮询 done/ 等待回执。
 
         Returns:
             int order_id（>0，已提交/成交；超时时已追撤），或 None（确认失败）
         """
-        if volume is None or volume <= 0:
-            logger.error(f'IPC下单参数错误: volume={volume}')
+        try:
+            valid_volume = (not isinstance(volume, bool) and math.isfinite(float(volume))
+                            and float(volume) > 0 and int(volume) == float(volume))
+        except (TypeError, ValueError, OverflowError):
+            valid_volume = False
+        if action not in ('buy', 'sell') or not valid_volume:
+            logger.error(f'IPC下单参数错误: action={action}, volume={volume}')
             return None
+        published = False
         # 快速失败：大QMT离线时不再空等 order_timeout(默认30秒)阻塞策略线程，
         # 立即返回并给出明确错误（断连感知，参考 xtquant_big_convert 的连接健康门禁）。
         if not self._is_qmt_alive():
@@ -526,7 +571,7 @@ class QmtIpcTrader:
             price = 0 if market_order else self.select_slippage(stock_code, float(price), action)
             if not market_order and (not math.isfinite(price) or price <= 0):
                 raise ValueError('委托价无效')
-            order_id = _next_order_id()
+            order_id = self._claim_order_id(order_id)
             self._register_order_id(order_id)
             order = {
                 'version': '1.0',
@@ -542,15 +587,15 @@ class QmtIpcTrader:
                 'timeout_sec': self.order_timeout,
                 'remark': order_remark or '',
             }
-            ipc_secret = getattr(config, 'QMT_IPC_SECRET', '') if config else ''
-            if ipc_secret:
-                order['secret'] = ipc_secret
+            if self.ipc_secret:
+                order['secret'] = self.ipc_secret
             # 原子写入：.tmp → rename
             tmp = self._dir('orders', 'pending', f'_{order_id}.tmp')
             final = self._dir('orders', 'pending', f'ord_{order_id}.json')
             with open(tmp, 'w', encoding='utf-8') as f:
                 json.dump(order, f, ensure_ascii=False, indent=2)
             os.rename(tmp, final)
+            published = True
             logger.info(f'IPC下单已提交: {action} {stock_code} {volume}股 @ {price}, order_id={order_id}')
 
             if wait_for_receipt is None:
@@ -585,7 +630,20 @@ class QmtIpcTrader:
             return order_id
         except Exception as e:
             logger.error(f'IPC下单异常: {e}')
-            return None
+            return order_id if published else None
+
+    def _claim_order_id(self, order_id=None):
+        """独占标识文件不随回执归档，进程重启后也不能复用旧委托号。"""
+        for _ in range(getattr(config, 'QMT_IPC_ORDER_ID_RETRIES', 10)):
+            candidate = order_id if order_id is not None else _next_order_id()
+            try:
+                with open(self._dir('orders', 'claims', 'ord_%s.claim' % candidate), 'x'):
+                    pass
+                return candidate
+            except FileExistsError:
+                if order_id is not None:
+                    raise ValueError('委托号已被占用')
+        raise RuntimeError('无法取得唯一 IPC 委托号')
 
     def buy(self, security='600031.SH', order_type=_STOCK_BUY, amount=100,
             price_type=None, price=20, strategy_name='', order_remark=''):
@@ -600,15 +658,20 @@ class QmtIpcTrader:
     def order_stock(self, stock_code='600031.SH', order_type=_STOCK_BUY, order_volume=100,
                     price_type=None, price=20, strategy_name='', order_remark=''):
         """统一下单接口，兼容 easy_qmt_trader.order_stock()。"""
+        if order_type not in (_STOCK_BUY, _STOCK_SELL):
+            return None
         action = 'buy' if order_type == _STOCK_BUY else 'sell'
         return self._send_ipc_order(action, stock_code, order_volume, price, strategy_name, order_remark, price_type)
 
     def order_stock_async(self, stock_code='600031.SH', order_type=_STOCK_BUY, order_volume=100,
-                          price_type=None, price=20, strategy_name='', order_remark=''):
+                          price_type=None, price=20, strategy_name='', order_remark='', order_id=None, request_id=None):
         """原子发布指令后立即返回本地委托号，不阻塞监控等待柜台。"""
+        if order_type not in (_STOCK_BUY, _STOCK_SELL):
+            return None
         action = 'buy' if order_type == _STOCK_BUY else 'sell'
         return self._send_ipc_order(action, stock_code, order_volume, price, strategy_name,
-                                    order_remark, price_type, wait_for_receipt=False)
+                                    order_remark, price_type, wait_for_receipt=False,
+                                    order_id=order_id, request_id=request_id)
 
     # ------------------------------------------------------------------
     # 撤单
@@ -774,7 +837,8 @@ class QmtIpcTrader:
             order_id=oid,
             order_sysid=str(rec.get('entrust_id', '')),
             order_time=self._receipt_time(rec),
-            native_deals=rec.get('deals'),
+            native_deals=(list({str(deal['trade_id']): deal for deal in rec['deals']}.values())
+                          if isinstance(rec.get('deals'), list) else None),
             order_type=_STOCK_BUY if rec.get('action') == 'buy' else _STOCK_SELL,
             order_volume=volume,
             price_type=rec.get('qmt_price_type', 11),
@@ -805,13 +869,15 @@ class QmtIpcTrader:
                 except OSError:
                     continue
                 rec = self._read_json(fpath)
-                if not rec:
+                if not isinstance(rec, dict) or not rec:
                     continue
                 if rec.get('account_id') and str(rec['account_id']) != str(self.account):
                     continue
                 if directory != 'done':
-                    rec = dict(rec, status='pending', total_volume=rec.get('volume', 0),
+                    rec = dict(rec, status='submitted', total_volume=rec.get('volume', 0),
                                orig_timestamp=rec.get('timestamp'))
+                if not self._receipt_account_valid(rec):
+                    continue
                 order = self._rec_to_order(rec)
                 orders[str(order.order_id)] = order
         return list(orders.values())
@@ -966,21 +1032,20 @@ class QmtIpcTrader:
 
     def _find_done_record(self, order_id):
         """在 done/ 目录查找指定 order_id 的回执。"""
-        done_dir = self._dir('orders', 'done')
-        if not os.path.isdir(done_dir):
-            return None
-        # 优先按标准文件名精确查找
-        exact = os.path.join(done_dir, f'ord_{order_id}.json')
-        rec = self._read_json(exact)
-        if rec:
-            return rec
-        # 回退：遍历匹配 order_id 字段
-        for fname in os.listdir(done_dir):
-            if not fname.endswith('.json'):
+        for directory in ('done', 'done_archive'):
+            done_dir = self._dir('orders', directory)
+            if not os.path.isdir(done_dir):
                 continue
-            rec = self._read_json(os.path.join(done_dir, fname))
-            if rec and str(rec.get('order_id')) == str(order_id):
+            exact = os.path.join(done_dir, f'ord_{order_id}.json')
+            rec = self._read_json(exact)
+            if isinstance(rec, dict) and self._receipt_account_valid(rec):
                 return rec
+            for fname in os.listdir(done_dir):
+                if not fname.endswith('.json'):
+                    continue
+                rec = self._read_json(os.path.join(done_dir, fname))
+                if isinstance(rec, dict) and self._receipt_account_valid(rec) and str(rec.get('order_id')) == str(order_id):
+                    return rec
         return None
 
     def _write_cancel_dir_check(self):
@@ -1030,9 +1095,9 @@ class QmtIpcTrader:
                 rows.append({
                     '账号类型': order.account_type, '资金账号': order.account_id,
                     '证券代码': str(order.stock_code)[:6], '委托类型': order.order_type,
-                    '成交编号': fill['trade_id'], '成交时间': fill['time'],
+                    '成交编号': fill['trade_id'], '成交时间': fill.get('time', order.order_time),
                     '成交均价': fill['price'], '成交数量': fill['volume'],
-                    '成交金额': fill['amount'], '订单编号': order.order_id,
+                    '成交金额': fill.get('amount', fill['price'] * fill['volume']), '订单编号': order.order_id,
                     '柜台合同编号': getattr(order, 'order_sysid', ''),
                     '策略名称': order.strategy_name, '委托备注': order.order_remark,
                 })

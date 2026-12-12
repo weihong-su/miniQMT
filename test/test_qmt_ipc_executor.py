@@ -221,7 +221,9 @@ class TestProcessOrderFlow(_ExecBase):
         try: ex.process_one_order(self.acc, path)
         finally: ex._try_connect_xttrader = _o
         rec = json.load(open(os.path.join(self.acc["dirs"]["done"],"ord_301.json"), encoding="utf-8"))
-        self.assertEqual(rec["status"], "cancelled_timeout")
+        # 撤单尚未由柜台确认，必须保留在途状态和处理文件。
+        self.assertEqual(rec["status"], "pending")
+        self.assertTrue(os.path.exists(os.path.join(self.acc["dirs"]["processing"], "ord_301.json")))
         self.assertIn(9001, fake.cancel_called)
 
     def test_partial_waits_until_full_fill(self):

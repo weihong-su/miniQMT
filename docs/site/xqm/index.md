@@ -83,6 +83,8 @@
 
 ## 下一步
 
+- [通过网关接入大 QMT 文件 IPC](guides/file-ipc.md)：按账号选择后端、稳定请求和模拟验证。
+
 - [架构说明](architecture.md) — 了解分层设计和健康监控机制
 - [配置指南](configuration/index.md) — 根据你的场景选择配置方式
 - [API 手册](api/index.md) — 完整的接口参考

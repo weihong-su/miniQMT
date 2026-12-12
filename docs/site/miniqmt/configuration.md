@@ -214,7 +214,7 @@ flowchart TD
     IPC/RPC 交易后端会归一 QMT 委托状态，查询结果补齐 `status_msg`、`order_remark`、`strategy_name` 等字段。RPC 部分成交回调只推新增成交量，`rejected` / `cancelled` 不触发成交回调，避免把废单或撤单误落成真实成交。
 
 !!! tip "控制台快捷配置"
-    `miniqmt.bat` 菜单 `[n] Tushare Pro 数据源配置` / `[o] 大QMT IPC Trader 配置` / `[p] XtTrader 通道总控` 可直接切换通道、改 RPC/Redis/目录等配置。
+    `miniqmt.bat` 菜单 `[n] Tushare Pro 数据源配置` / `[o] 大QMT IPC Trader 配置` / `[p] XtTrader 通道总控` 可直接切换直连/HTTP 网关/IPC/RPC、改 RPC/Redis/目录等配置。服务管理页 [x]/[y]/[z] 对应网关账号后端配置、IPC 只读诊断和原请求回执查询，详见[网关 IPC 指南](../xqm/guides/file-ipc.md)。
 
 ### 大QMT RPC (Redis/ZMQ) Fallback 参数  [v3.7.0]
 
@@ -557,7 +557,7 @@ miniQMT 内部统一使用 `000001.SZ` / `600036.SH` / `920118.BJ` 格式。用�
 
 ## 发布版本号
 
-当前发布版本为 **v3.9.8（2026-12-03）**，版本号统一存放在项目根目录的 `release_version.json`。web1.0 由 `web_server.py` 渲染首页时替换 `%MINIQMT_RELEASE_VERSION%`（**运行时**注入，改完重启即生效）；web2.0 由 `web2.0/vite.config.ts` 在构建时替换同名占位符（**构建时**注入，必须重新 `npm run build` 才生效）。
+当前发布版本为 **v3.9.9（2026-12-12）**，版本号统一存放在项目根目录的 `release_version.json`。web1.0 由 `web_server.py` 渲染首页时替换 `%MINIQMT_RELEASE_VERSION%`（**运行时**注入，改完重启即生效）；web2.0 由 `web2.0/vite.config.ts` 在构建时替换同名占位符（**构建时**注入，必须重新 `npm run build` 才生效）。
 
 !!! warning "发布清单不止两个文件"
     此处原先写的是「只需要同步更新 `release_version.json` 和 `CHANGELOG.md`」，据此执行已经

@@ -200,3 +200,16 @@ class TestMyFeature(TestBase):
 ```
 
 测试运行时自动备份生产 DB，测试完成后恢复。
+
+
+### v3.9.9 发布验证
+
+控制台新增后端编辑、只读诊断和原请求查询，纳入 launcher_deployment 与 fast 分组。可用隔离入口执行全部配置分组：
+
+```powershell
+.\.venv\Scripts\python.exe test\run_ipc_audit.py --all-regression --output docs\reports\release_verify
+```
+
+该入口复制源码、使用虚拟账号和模拟柜台，按唯一模块执行全部分组；输出逐模块日志、JUnit XML、源码指纹及汇总 JSON。发布时要求失败、错误、跳过和模块加载失败均为 0。
+
+本次 v3.9.9 发布前单轮完成 40 分组、140 唯一模块、3072 项用例，全部通过；失败、错误、跳过、加载失败均为 0，耗时 1537.617 秒。Web 文档严格构建通过。

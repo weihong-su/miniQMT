@@ -51,8 +51,8 @@
 }
 ```
 
-!!! warning "止盈止损启动配置的当前实现边界"
-    `standalone_config.py` 会解析 `enable_stop_profit`、`stop_loss_ratio`、`initial_take_profit_*`、`stop_profit_interval` 等字段，但当前 `StandaloneApplication._build_server_config()` 尚未把这些字段透传给 `XtQuantServerConfig`。因此独立服务启动时使用 `server_runner.py` / `StopProfitConfig` 的默认值：止盈止损监控默认启用、固定止损默认 `-0.075`，首次止盈/回撤/卖出比例/检测间隔/去重窗口使用 `StopProfitConfig` 默认。服务启动后，可通过 `/api/v1/stop-profit/config` 运行时更新 `stop_loss_ratio`、`initial_take_profit_ratio`、`initial_take_profit_pullback_ratio`、`initial_take_profit_sell_ratio` 和 `monitor_interval`。
+!!! note "策略负责方"
+    独立服务会透传下述止盈止损开关和参数。主程序内嵌启动网关时，由主程序负责策略，网关自动止盈止损关闭，避免两个策略引擎同时为同一账号卖出。首次验证 IPC 建议在网关配置中设置 `enable_stop_profit=false`。
 
 ## 服务级参数
 
@@ -73,20 +73,22 @@
 | `watchdog_interval` | float | `10.0` | 服务线程存活检查间隔（秒） |
 | `watchdog_restart_cooldown` | float | `30.0` | 看门狗重启冷却（秒） |
 | `heartbeat_interval` | float | `1800.0` | 心跳日志间隔（秒） |
-| `enable_stop_profit` | bool | `true` | 配置文件会解析；当前启动透传尚未接入，服务按 `XtQuantServerConfig` 默认启用 |
-| `stop_loss_ratio` | float | `-0.075` | 配置文件会解析；当前启动透传尚未接入，运行时可通过 `/api/v1/stop-profit/config` 更新 |
-| `initial_take_profit_ratio` | float | `0.06` | 配置文件会解析；当前启动透传尚未接入，运行时可通过 `/api/v1/stop-profit/config` 更新 |
-| `initial_take_profit_pullback_ratio` | float | `0.005` | 配置文件会解析；当前启动透传尚未接入，运行时可通过 `/api/v1/stop-profit/config` 更新 |
-| `initial_take_profit_sell_ratio` | float | `0.6` | 配置文件会解析；当前启动透传尚未接入，运行时可通过 `/api/v1/stop-profit/config` 更新 |
-| `stop_profit_interval` | float | `3.0` | 配置文件会解析；当前启动透传尚未接入，运行时字段名为 `monitor_interval` |
-| `stop_profit_dedup_seconds` | float | `60.0` | 配置文件会解析；当前 `/api/v1/stop-profit/config` 未暴露该字段，使用 `StopProfitConfig` 默认 |
+| `enable_stop_profit` | bool | `true` | 启动时透传，`false` 时不启动网关止盈止损线程 |
+| `stop_loss_ratio` | float | `-0.075` | 启动时透传；运行时可通过 `/api/v1/stop-profit/config` 更新 |
+| `initial_take_profit_ratio` | float | `0.06` | 启动时透传；运行时可通过 `/api/v1/stop-profit/config` 更新 |
+| `initial_take_profit_pullback_ratio` | float | `0.005` | 启动时透传；运行时可通过 `/api/v1/stop-profit/config` 更新 |
+| `initial_take_profit_sell_ratio` | float | `0.6` | 启动时透传；运行时可通过 `/api/v1/stop-profit/config` 更新 |
+| `stop_profit_interval` | float | `3.0` | 启动时透传；运行时字段名为 `monitor_interval` |
+| `stop_profit_dedup_seconds` | float | `60.0` | 启动时透传；当前 `/api/v1/stop-profit/config` 未暴露该字段 |
 
 ## account_config.json 账号参数
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
 | `account_id` | str | **必需** | QMT 交易账号 |
-| `qmt_path` | str | **必需** | `userdata_mini` 目录路径（Windows 路径） |
+| `backend` | str | `"xttrader"` | `"xttrader"` 或 `"ipc"`，同一网关可按账号混用 |
+| `ipc_root` | str\|null | `config.QMT_IPC_ROOT` | IPC 共享根目录，实际使用根目录下的账号子目录 |
+| `qmt_path` | str | 原生后端必需 | `userdata_mini` 目录路径；IPC 后端可省略 |
 | `account_type` | str | `"STOCK"` | `STOCK`（股票）/ `FUTURE`（期货） |
 | `call_timeout` | float | `3.0` | 单次 API 调用超时（秒） |
 | `connect_timeout` | float | `30.0` | xttrader 连接超时，超时后不挂起进程 |

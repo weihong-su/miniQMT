@@ -16,6 +16,9 @@ class TestConfigEnvOverrides(unittest.TestCase):
             "XQM_PORT",
             "ENABLE_XTQUANT_MANAGER",
             "XTQUANT_MANAGER_URL",
+            "XTQUANT_MANAGER_TOKEN",
+            "XQM_API_TOKEN",
+            "QMT_API_TOKEN",
             "WEB_SERVER_PORT",
             "WEB_PUBLIC_MODE",
             "MINIQMT_DISABLE_DOTENV",
@@ -97,6 +100,17 @@ class TestConfigEnvOverrides(unittest.TestCase):
             os.environ["ENABLE_XTQUANT_MANAGER"] = "false"
             self._reload_config()._load_dotenv_fallback(path)
             self.assertFalse(self._reload_config().ENABLE_XTQUANT_MANAGER)
+
+    def test_gateway_token_priority_matches_gateway_configuration(self):
+        os.environ["QMT_API_TOKEN"] = "test-web-token"
+        os.environ["XQM_API_TOKEN"] = "test-gateway-token"
+        os.environ.pop("XTQUANT_MANAGER_TOKEN", None)
+        self.assertEqual(self._reload_config().XTQUANT_MANAGER_TOKEN, "test-gateway-token")
+        os.environ["XTQUANT_MANAGER_TOKEN"] = "test-explicit-client-token"
+        self.assertEqual(self._reload_config().XTQUANT_MANAGER_TOKEN, "test-explicit-client-token")
+        os.environ.pop("XTQUANT_MANAGER_TOKEN")
+        os.environ.pop("XQM_API_TOKEN")
+        self.assertEqual(self._reload_config().XTQUANT_MANAGER_TOKEN, "test-web-token")
 
     def test_web_server_port_reads_env(self):
         os.environ["WEB_SERVER_PORT"] = "5100"

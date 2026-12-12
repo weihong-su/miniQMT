@@ -36,7 +36,20 @@ X-API-Token: <token>
 
 ---
 
+IPC 报价保留 _source、_tradable 与来源时间，拒绝原因放在响应 meta.quote_status 中；盘后参考行情不能触发自动策略。
+
+## 证券详情
+
+```http
+GET /api/v1/market/instrument?account_id=SIM_ACCOUNT&stock_code=000001.SZ
+X-API-Token: <token>
+```
+
+返回可用的名称、UpStopPrice、DownStopPrice 等字段，来源不可用时保留真实缺失状态。
+
 ## 历史行情
+
+IPC 账号不提供原生历史查询和下载，对应接口返回 501。主程序沿用既有 Tushare / Mootdx 历史源，SDK 根据后端能力跳过上述原生调用。
 
 ```http
 GET /api/v1/market/history

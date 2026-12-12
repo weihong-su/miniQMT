@@ -46,3 +46,25 @@ xqm_manager.bat start
 
 !!! note "Git Bash 兼容性"
     `xqm_manager.bat` 请在 `cmd.exe` 或 PowerShell 中运行。在 Git Bash 中 `timeout` 命令语法不同，会报错，但服务本身功能不受影响。
+
+
+## miniqmt.bat 网关与 IPC 命令（v3.9.9）
+
+主菜单 [2] → 服务管理页新增：
+
+| 菜单 | 命令 | 行为 |
+| --- | --- | --- |
+| [x] | xqm-backend | 预览账号后端配置；显式应用前检查停机与未知请求 |
+| [y] | xqm-ipc-status | 只读核对心跳、账户、行情文件和执行器版本 |
+| [z] | xqm-request | 使用原 request_id 查询网关回执，不重发委托 |
+
+```powershell
+.\miniqmt.bat xqm-backend --account SIM_ACCOUNT --backend ipc --ipc-root C:\QuantIPC
+.\miniqmt.bat xqm-backend --account SIM_ACCOUNT --backend ipc --ipc-root C:\QuantIPC --apply
+.\miniqmt.bat xqm-ipc-status --account SIM_ACCOUNT
+.\miniqmt.bat xqm-request --account SIM_ACCOUNT --request-id ORIGINAL_REQUEST_ID
+```
+
+默认只预览。应用前先在原配置下核对请求终态，再停止网关与目标账号；未知台账或不可读台账都会阻止变更，其他账号与配置字段保留。
+通道总控 [p] → [7] 保存 HTTP 网关通道；[x] 的 backend=ipc 是服务端选择。[p] 的四个选项统一保存互斥开关，环境变量仍优先于 .env，覆写冲突会显示提示。
+`--help` / `--version` 可在没有账号配置时使用。版本号由统一 release_version.json 读取。

@@ -2295,7 +2295,8 @@ class DataManager:
         """
         try:
             adjusted_code = self._adjust_stock(stock_code)
-            if getattr(config, "ENABLE_QMT_IPC_FALLBACK", False):
+            if (getattr(config, "ENABLE_QMT_IPC_FALLBACK", False) or
+                    getattr(getattr(self, "xt", None), "source_backend", None) == "ipc"):
                 if self.xt is None:
                     self.xt = _create_xtdata()
                 tick = self.xt.get_full_tick([adjusted_code]).get(adjusted_code)
@@ -2490,6 +2491,8 @@ class DataManager:
 
     def get_latest_xtdata(self, stock_code):
         """获取最新行情数据"""
+        if getattr(getattr(self, "xt", None), "source_backend", None) == "ipc":
+            return self.get_latest_data(stock_code)
         stock_code = self._adjust_stock(stock_code)
 
         if not self.xt:

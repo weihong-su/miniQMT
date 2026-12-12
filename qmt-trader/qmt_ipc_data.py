@@ -85,9 +85,9 @@ def read_snapshot(root, account, name, max_age, value=None):
 
 class QmtIpcDataAdapter:
     """通过大 QMT 导出的报价文件提供行情接口。"""
-    def __init__(self, account=None):
+    def __init__(self, account=None, ipc_root=None):
         self.account = account or config.get_account_config().get("account_id", "")
-        self.root = os.path.join(config.QMT_IPC_ROOT, str(self.account))
+        self.root = os.path.join(config.QMT_IPC_ROOT if ipc_root is None else ipc_root, str(self.account))
         self._lock = _subscriptions_lock
         self._quote_diagnostics = threading.local()
 

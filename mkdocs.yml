@@ -131,6 +131,7 @@ nav:
       - 安全配置: xqm/guides/security.md
       - 可观测性实战: xqm/guides/observability.md
       - 与 miniQMT 集成: xqm/guides/miniqmt-integration.md
+      - 大QMT文件IPC接入: xqm/guides/file-ipc.md
     - 参考:
       - Python SDK: xqm/sdk.md
       - 服务管理脚本: xqm/service-management.md

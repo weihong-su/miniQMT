@@ -505,7 +505,8 @@ ENABLE_XTQUANT_MANAGER = _env_bool("ENABLE_XTQUANT_MANAGER", False)
 XTQUANT_MANAGER_PORT = _env_int("XQM_PORT", 8888, 1, 65535)
 XTQUANT_MANAGER_URL = os.environ.get("XTQUANT_MANAGER_URL") or f"http://127.0.0.1:{XTQUANT_MANAGER_PORT}"
 # XtQuantManager API Token（空字符串表示不验证）
-XTQUANT_MANAGER_TOKEN = ""
+XTQUANT_MANAGER_TOKEN = (os.environ.get("XTQUANT_MANAGER_TOKEN") or
+                         os.environ.get("XQM_API_TOKEN") or os.environ.get("QMT_API_TOKEN") or "")
 # XtQuantManager HTTP 服务速率限制（次/分钟，0=不限速）
 # 默认 600：持仓监控每3秒×3只股票=60次/分钟，HealthMonitor+资产查询约30次/分钟，
 # 合计约90次/分钟；设600留足6倍余量，避免 HTTP 429 错误。
@@ -525,6 +526,15 @@ QMT_IPC_ROOT = os.environ.get("QMT_IPC_ROOT", r"C:\QuantIPC")
 QMT_IPC_SECRET = os.environ.get("QMT_IPC_SECRET", "")
 # 下单后等待成交回执的最大秒数
 QMT_IPC_ORDER_TIMEOUT = 30
+QMT_IPC_SLIPPAGE = 0.01  # IPC 限价委托与客户端风险预留的默认滑点
+QMT_IPC_ORDER_ID_BITS = 53  # 委托号保持 JavaScript 安全整数
+QMT_IPC_ORDER_ID_RETRIES = 10  # 原子占位发生碰撞时的生成上限
+QMT_IPC_STOP_TIMEOUT = 2.0  # 回报轮询退出等待上限
+XQM_REQUEST_DATA_DIR = os.path.join(DATA_DIR, 'xqm_requests')  # 本地持久化请求台账
+XQM_REQUEST_DB_TIMEOUT = 5.0  # 请求台账并发事务等待上限
+XQM_CONSOLE_HTTP_TIMEOUT = 3.0  # 控制台只读回执请求超时
+XQM_CALLBACK_POLL_INTERVAL = 3.0  # HTTP 回报及账号状态轮询间隔
+XQM_CLIENT_CACHE_LIMIT = 4096  # HTTP 委托映射与回报去重缓存上限
 # 心跳文件最大允许间隔（秒），超过此值判定大QMT离线
 QMT_IPC_HEARTBEAT_MAX_AGE = 10
 # 成交回报轮询线程扫描 done/ 目录的间隔（秒）

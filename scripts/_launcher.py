@@ -15,6 +15,9 @@ miniQMT 总控制台后端（被 miniqmt.bat 调用）。
   xqm-start                  启动 xtquant_manager 网关
   xqm-stop                   停止 xtquant_manager 网关
   xqm-status                 查看 xtquant_manager 运行状态
+  xqm-backend                预览或停机应用账号后端配置
+  xqm-ipc-status             只读核对账号 IPC 文件
+  xqm-request                按原 request_id 只读查询回执
   xqm-ui                     在浏览器打开 web2.0/1.0 界面
   autobuy-start              启动自动买入服务（实盘）
   autobuy-simulate           启动自动买入服务（模拟，不下单）
@@ -151,6 +154,7 @@ def load_accounts() -> list[dict]:
             "account_id":   cfg.get("account_id", ""),
             "account_type": cfg.get("account_type", "STOCK"),
             "qmt_path":     cfg.get("qmt_path", ""),
+            **{key: cfg[key] for key in ("backend", "ipc_root") if key in cfg},
         }]
     return [a for a in accounts if a.get("account_id")]
 
@@ -771,6 +775,7 @@ def check_account_config() -> dict:
             "account_id":   cfg.get("account_id", ""),
             "account_type": cfg.get("account_type", "STOCK"),
             "qmt_path":     cfg.get("qmt_path", ""),
+            **{key: cfg[key] for key in ("backend", "ipc_root") if key in cfg},
         }]
 
     seen_ids = set()
@@ -784,10 +789,13 @@ def check_account_config() -> dict:
             issues.append("account_id 重复")
         else:
             seen_ids.add(acc_id)
-        if not qmt_path:
+        backend = acc.get("backend", "xttrader")
+        if backend not in ("xttrader", "ipc"):
+            issues.append("backend 仅允许 xttrader 或 ipc")
+        if backend != "ipc" and not qmt_path:
             issues.append("缺少 qmt_path")
         path_exists = bool(qmt_path) and os.path.exists(qmt_path)
-        if qmt_path and not path_exists:
+        if backend != "ipc" and qmt_path and not path_exists:
             issues.append("qmt_path 不存在")
         result["accounts"].append({
             "account_id":      acc_id,
@@ -1189,7 +1197,8 @@ def _ensure_xqm_config(host: str = "0.0.0.0") -> Path | None:
 
     valid_accounts = [
         a for a in accounts
-        if isinstance(a, dict) and a.get("account_id") and a.get("qmt_path")
+        if isinstance(a, dict) and a.get("account_id") and
+           (a.get("backend", "xttrader") == "ipc" or a.get("qmt_path"))
     ]
     if not valid_accounts:
         return None
@@ -1200,7 +1209,7 @@ def _ensure_xqm_config(host: str = "0.0.0.0") -> Path | None:
         "port": _xqm_port(),
         "api_token": "",
         "rate_limit": 600,
-        "enable_stop_profit": True,
+        "enable_stop_profit": not any(a.get("backend") == "ipc" for a in valid_accounts),
     }
 
     out_path = XQM_CONFIG_PATH
@@ -1360,6 +1369,198 @@ def _xqm_access_urls(bind_host: str, port: int) -> str:
             return f"{local}  (本机)  |  http://{lan_ip}:{port}  (局域网)"
         return f"{local}  (绑定 0.0.0.0：全部网卡可达)"
     return f"http://{bind_host}:{port}"
+
+
+def _xqm_accounts(account_id=None):
+    accounts = load_accounts()
+    if account_id:
+        selected = [row for row in accounts if str(row["account_id"]) == str(account_id)]
+        if not selected:
+            raise ValueError("账号不在本地 account_config.json 中")
+        return selected
+    return accounts
+
+
+def _xqm_configuration_blocked(accounts):
+    """配置切换前确认服务停止，并保留本地未知请求保护。"""
+    if _xqm_is_port_in_use(_xqm_port()):
+        print("  ✗ 请先停止网关，再应用后端配置")
+        return True
+    all_ids = [row["account_id"] for row in load_accounts()]
+    import config as settings
+    import hashlib
+    import sqlite3
+    directory = Path(settings.XQM_REQUEST_DATA_DIR)
+    if not directory.is_absolute():
+        directory = PROJECT_ROOT / directory
+    for account in accounts:
+        account_id = str(account["account_id"])
+        pid, _ = _resolve_account_process(account_id, all_ids, cleanup_stale=False)
+        if pid is not None:
+            print(f"  ✗ 请先停止账号 {account_id} 的主程序")
+            return True
+        database = directory / (hashlib.sha256(account_id.encode("utf-8")).hexdigest() + ".db")
+        if not database.exists():
+            continue
+        try:
+            from xtquant_manager.request_store import TERMINAL_STATUSES
+            connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
+            try:
+                placeholders = ",".join("?" for _ in TERMINAL_STATUSES)
+                count = connection.execute("SELECT COUNT(*) FROM ipc_requests WHERE status NOT IN (" +
+                                           placeholders + ")", TERMINAL_STATUSES).fetchone()[0]
+            finally:
+                connection.close()
+        except Exception:
+            print("  ✗ 请求台账不可读，保留配置；请先在原配置下核对")
+            return True
+        if count:
+            print(f"  ✗ 账号 {account_id} 仍有 {count} 个在途/未知请求；请先查询原回执并核对终态")
+            return True
+    return False
+
+
+def cmd_xqm_backend(args):
+    """预览或停机应用账号后端，不触发下单、自动重启或台账删除。"""
+    try:
+        original = CONFIG_PATH.read_bytes()
+        accounts = _xqm_accounts(getattr(args, "account", None))
+        if not getattr(args, "account", None):
+            for index, row in enumerate(accounts, 1):
+                print(f"  [{index}] {row['account_id']}  backend={row.get('backend', 'xttrader')}")
+            selected = input("选择账号序号（回车取消）: ").strip()
+            if not selected:
+                return 0
+            number = int(selected)
+            if not 1 <= number <= len(accounts):
+                raise ValueError("账号序号超出范围")
+            accounts = [accounts[number-1]]
+        account = accounts[0]
+        backend = getattr(args, "backend", None)
+        if backend is None:
+            backend = input("后端 [1=IPC, 2=xttrader, 回车取消]: ").strip()
+            if not backend:
+                return 0
+            backend = {"1": "ipc", "2": "xttrader"}.get(backend, backend)
+        if backend not in ("ipc", "xttrader"):
+            raise ValueError("backend 仅允许 ipc 或 xttrader")
+        if backend == "xttrader" and not account.get("qmt_path"):
+            raise ValueError("xttrader 后端必须先填写 qmt_path")
+        import config as settings
+        root = getattr(args, "ipc_root", None) or account.get("ipc_root") or settings.QMT_IPC_ROOT
+        if backend == "ipc" and getattr(args, "backend", None) is None:
+            root = input(f"IPC 根目录（回车保留 {root}）: ").strip() or root
+        if backend == "ipc" and not Path(root).is_absolute():
+            raise ValueError("IPC 根目录必须是绝对路径")
+        print(f"  账号 {account['account_id']}: {account.get('backend', 'xttrader')} → {backend}")
+        if backend == "ipc":
+            print(f"  IPC 根目录: {root}")
+        apply = bool(getattr(args, "apply", False))
+        if getattr(args, "backend", None) is None:
+            apply = input("应用上述配置？输入 yes 确认: ").strip().lower() == "yes"
+        if not apply:
+            print("  仅预览；命令行添加 --apply 后应用")
+            return 0
+        if _xqm_configuration_blocked(accounts):
+            return 1
+        document = json.loads(original.decode("utf-8-sig"))
+        rows = document.get("accounts") or [document]
+        target = next(row for row in rows if str(row.get("account_id")) == str(account["account_id"]))
+        target["backend"] = backend
+        if backend == "ipc":
+            target["ipc_root"] = str(root)
+        temporary = CONFIG_PATH.with_name(CONFIG_PATH.name + ".%s.tmp" % os.getpid())
+        try:
+            with temporary.open("x", encoding="utf-8", newline="\n") as handle:
+                handle.write(json.dumps(document, ensure_ascii=False, indent=2) + "\n")
+            if CONFIG_PATH.read_bytes() != original:
+                raise ValueError("配置已被其他操作修改，请重新预览")
+            os.replace(temporary, CONFIG_PATH)
+        finally:
+            temporary.unlink(missing_ok=True)
+        print("  ✓ 后端配置已保存；按 [p] 选择 HTTP 通道，再启动网关和账号")
+        return 0
+    except (ValueError, IndexError, OSError, KeyError) as error:
+        print(f"  ✗ 配置未应用: {error}")
+        return 1
+
+
+def cmd_xqm_ipc_status(args):
+    """只读核对本机 IPC 文件，不订阅行情或启动执行器。"""
+    try:
+        accounts = _xqm_accounts(getattr(args, "account", None))
+        import config as settings
+        directory = str(PROJECT_ROOT / "qmt-trader")
+        if directory not in sys.path:
+            sys.path.insert(0, directory)
+        from qmt_ipc_data import QmtIpcDataAdapter
+        passed, found = True, False
+        for account in accounts:
+            if account.get("backend", "xttrader") != "ipc":
+                print(f"  {account['account_id']}: xttrader（无文件 IPC 诊断）")
+                continue
+            found = True
+            root = account.get("ipc_root") or settings.QMT_IPC_ROOT
+            status = QmtIpcDataAdapter(account=account["account_id"], ipc_root=root).get_readiness(stock_list=[])
+            print(f"  {account['account_id']}: IPC 根目录={root}")
+            for key, label in (("heartbeat", "心跳"), ("account", "账户"), ("quotes", "行情文件")):
+                value = status[key]
+                print(f"    {label}: {'可用' if value['available'] else '不可用'}  来源={value.get('asof')}")
+                if value.get("error"):
+                    print(f"      原因: {value['error']}")
+            producer = status.get("producer") or {}
+            print(f"    执行器版本: {producer.get('version', '未报告')}")
+            print("    只读诊断不代表单股报价可交易；自动策略仍核验单股来源时间")
+            passed = passed and status["ready"]
+        return 0 if found and passed else 1
+    except (ValueError, OSError) as error:
+        print(f"  ✗ 诊断失败: {error}")
+        return 1
+
+
+def _xqm_get_json(path):
+    """仅发送带令牌的 GET，不在输出中暴露凭据。"""
+    import urllib.request
+    import urllib.error
+    import config as settings
+    token = (_env_value("XTQUANT_MANAGER_TOKEN") or _env_value("XQM_API_TOKEN") or
+             _env_value("QMT_API_TOKEN"))
+    if not token and XQM_CONFIG_PATH.exists():
+        try:
+            token = json.loads(XQM_CONFIG_PATH.read_text(encoding="utf-8")).get("api_token", "")
+        except (OSError, ValueError):
+            print("  ✗ 网关配置不可读，请先检查配置文件")
+            return None
+    base = _env_value("XTQUANT_MANAGER_URL", f"http://{XQM_CLIENT_HOST}:{_xqm_port()}").rstrip("/")
+    request = urllib.request.Request(base + path, headers={"X-API-Token": token} if token else {}, method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=settings.XQM_CONSOLE_HTTP_TIMEOUT) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        print(f"  ✗ 网关返回 HTTP {error.code}，请核对账号、令牌和请求标识")
+        return None
+    except (OSError, ValueError):
+        print("  ✗ 无法读取网关回执")
+        return None
+
+
+def cmd_xqm_request(args):
+    account_id = getattr(args, "account", None) or input("账号 ID: ").strip()
+    request_id = getattr(args, "request_id", None) or input("原 request_id（只读核对）: ").strip()
+    if not account_id or not request_id:
+        print("  ✗ 账号和 request_id 均必填")
+        return 1
+    from urllib.parse import quote
+    response = _xqm_get_json("/api/v1/accounts/%s/requests/%s" %
+                            (quote(account_id, safe=""), quote(request_id, safe="")))
+    if not response or not response.get("success"):
+        print("  请求未找到或尚不可核对；保留原标识，不换标识重发")
+        return 1
+    receipt = response["data"]
+    print(f"  账号={account_id}  request_id={request_id}")
+    print(f"  委托号={receipt.get('order_id')}  状态={receipt.get('status')}")
+    print("  本操作只查询原回执，不提交或重发委托")
+    return 0
 
 
 def cmd_xqm_start(_args) -> int:
@@ -2323,7 +2524,7 @@ def cmd_qmt_ipc_config(_args) -> int:
         print("\n" + "=" * 48)
         print("  大QMT文件IPC Trader — 当前状态")
         print("=" * 48)
-        print(f"  总开关  : {'✓ 已启用' if enabled else '✗ 已禁用 (使用 xttrader 直连)'}")
+        print(f"  总开关  : {'✓ 已启用' if enabled else '✗ 已禁用（主程序当前通道见 [p]）'}")
         print(f"  IPC目录 : {ipc_root}")
         hb_list = _heartbeat_status()
         if hb_list:
@@ -2334,7 +2535,7 @@ def cmd_qmt_ipc_config(_args) -> int:
         else:
             print(f"  大QMT心跳: 未检测到 (等待 executor 启动)")
         if enabled:
-            print(f"  提示    : 下单后 1-2 秒成交, 适合中低频策略")
+            print("  提示    : 指令与回报存在轮询延迟，成交以柜台回报为准")
         print("-" * 48)
 
     while True:
@@ -2351,7 +2552,7 @@ def cmd_qmt_ipc_config(_args) -> int:
         elif c == "1":
             current = _read_env_key("ENABLE_QMT_IPC_FALLBACK").lower() in ("true", "1", "yes", "on")
             new_val = "false" if current else "true"
-            _write_env_key("ENABLE_QMT_IPC_FALLBACK", new_val)
+            _set_trader_channel("ipc" if new_val == "true" else "miniqmt")
             print(f"\n  ✓ ENABLE_QMT_IPC_FALLBACK → {new_val}")
             if new_val == "true":
                 print("  ℹ 大QMT模式: 所有交易通过文件IPC路由到 executor 执行")
@@ -2385,14 +2586,26 @@ def cmd_qmt_ipc_config(_args) -> int:
 
 
 def _read_xttrader_status():
-    """读取当前 xttrader 通道状态：miniQMT/IPC/RPC 三选一。"""
-    ipc_enabled = _read_env_key("ENABLE_QMT_IPC_FALLBACK").lower() in ("true", "1", "yes", "on")
-    rpc_enabled = _read_env_key("ENABLE_QMT_RPC_FALLBACK").lower() in ("true", "1", "yes", "on")
-    if rpc_enabled:
-        return "rpc"
-    if ipc_enabled:
-        return "ipc"
-    return "miniqmt"
+    """按环境变量优先级读取四选一通道，冲突配置单独提示。"""
+    enabled = [mode for mode, key in (
+        ("gateway", "ENABLE_XTQUANT_MANAGER"), ("ipc", "ENABLE_QMT_IPC_FALLBACK"),
+        ("rpc", "ENABLE_QMT_RPC_FALLBACK"))
+        if _env_value(key).lower() in ("true", "1", "yes", "on")]
+    return "conflict" if len(enabled) > 1 else enabled[0] if enabled else "miniqmt"
+
+
+def _set_trader_channel(mode):
+    if mode not in ("miniqmt", "ipc", "rpc", "gateway"):
+        raise ValueError("未知交易通道")
+    mapping = {"ENABLE_XTQUANT_MANAGER": mode == "gateway",
+               "ENABLE_QMT_IPC_FALLBACK": mode == "ipc",
+               "ENABLE_QMT_RPC_FALLBACK": mode == "rpc"}
+    for key, enabled in mapping.items():
+        _write_env_key(key, "true" if enabled else "false")
+    overridden = [key for key, enabled in mapping.items() if key in os.environ and
+                  (os.environ[key].lower() in ("true", "1", "yes", "on")) != enabled]
+    if overridden:
+        print("  环境变量优先于 .env，请同步调整后重新打开控制台: " + ", ".join(overridden))
 
 
 def _get_rpc_display_info():
@@ -2437,13 +2650,17 @@ def _collect_runtime_status() -> list:
 def _print_xttrader_status():
     """在主菜单底部打印当前 xttrader 通道简述。"""
     mode = _read_xttrader_status()
-    label = {"miniqmt": "✓ miniQMT (xttrader 直连)", "ipc": "✓ 大QMT 文件IPC", "rpc": "✓ 大QMT RPC"}[mode]
+    label = {"miniqmt": "✓ miniQMT (xttrader 直连)", "ipc": "✓ 大QMT 文件IPC",
+             "rpc": "✓ 大QMT RPC", "gateway": "✓ XtQuantManager HTTP 网关",
+             "conflict": "✗ 多个交易通道同时开启，请修正配置"}[mode]
     print(f"  XtTrader 通道: {label}")
     if mode == "rpc":
         transport, host, port, db, pwd, allow_order = _get_rpc_display_info()
         masked_pwd = ("<%d字符>" % len(pwd)) if pwd else "<空>"
         order_tag = "+下单" if allow_order else "只读"
         print(f"    RPC: {transport}://{host}:{port}/db{db}  密码={masked_pwd}  {order_tag}")
+    elif mode == "gateway":
+        print("    后端按账号配置；服务管理 [x] 配置，[y] 诊断，[z] 查询原回执")
     elif mode == "ipc":
         ipc_root = _read_env_key("QMT_IPC_ROOT") or "C:\\QuantIPC"
         print(f"    IPC: {ipc_root}")
@@ -2462,6 +2679,7 @@ def cmd_xttrader_config(_args) -> int:
             ("miniqmt", "miniQMT xttrader 直连（默认）", "miniqmt"),
             ("ipc", "大QMT 文件 IPC Trader", "ipc"),
             ("rpc", "大QMT RPC Trader（Redis/ZMQ）", "rpc"),
+            ("gateway", "XtQuantManager HTTP（网关账号可选 IPC）", "gateway"),
         ]:
             tag = " <<< 当前使用" if mode == mode_key else ""
             print(f"  {'✓' if mode == mode_key else ' '} {desc}{tag}")
@@ -2473,6 +2691,10 @@ def cmd_xttrader_config(_args) -> int:
             print(f"  RPC 详情: {transport}://{host}:{port}/db{db}")
             print(f"    密码: {masked_pwd}  |  下单: {order_tag}")
             print(f"    部署文档: docs/site/miniqmt/qmt-rpc-redis-setup.md")
+        elif mode == "gateway":
+            print("  HTTP 网关：服务管理 [x] 选择账号后端，[y] 诊断文件 IPC")
+        elif mode == "conflict":
+            print("  配置冲突：请通过下面的通道选项统一保存互斥开关")
         elif mode == "ipc":
             ipc_root = _read_env_key("QMT_IPC_ROOT") or "C:\\QuantIPC"
             print(f"  IPC 目录: {ipc_root}")
@@ -2489,24 +2711,23 @@ def cmd_xttrader_config(_args) -> int:
         print("  [4] RPC 连接配置 (host/port/db/password)")
         print("  [5] RPC 下单开关 (当前只读安全模式, 联调完成后再开)")
         print("  [6] 打开 RPC Redis 部署文档")
+        print("  [7] 切换到 XtQuantManager HTTP 网关（后端按账号配置）")
         print("  [0] 返回主菜单")
         print()
-        c = input("请选择 [0-6]: ").strip()
+        c = input("请选择 [0-7]: ").strip()
 
         if c == "0":
             return 0
 
         elif c == "1":
-            _write_env_key("ENABLE_QMT_IPC_FALLBACK", "false")
-            _write_env_key("ENABLE_QMT_RPC_FALLBACK", "false")
+            _set_trader_channel("miniqmt")
             print("\n  ✓ 已切换到 miniQMT xttrader 直连")
             print("  ⚠ 重启 miniQMT 后生效")
             input("\n按回车键继续...")
 
         elif c == "2":
             # 先关掉 RPC（互斥）
-            _write_env_key("ENABLE_QMT_RPC_FALLBACK", "false")
-            _write_env_key("ENABLE_QMT_IPC_FALLBACK", "true")
+            _set_trader_channel("ipc")
             print("\n  ✓ 已切换到大QMT 文件 IPC Trader")
             print("  ℹ 订单将通过文件 IPC 路由到大QMT executor 执行")
             ipc_root = _read_env_key("QMT_IPC_ROOT") or "C:\\QuantIPC"
@@ -2516,13 +2737,18 @@ def cmd_xttrader_config(_args) -> int:
 
         elif c == "3":
             # 先关掉 IPC（互斥）
-            _write_env_key("ENABLE_QMT_IPC_FALLBACK", "false")
-            _write_env_key("ENABLE_QMT_RPC_FALLBACK", "true")
+            _set_trader_channel("rpc")
             print("\n  ✓ 已切换到大QMT RPC Trader")
             print("  ℹ 订单将通过 Redis RPC 路由到大QMT执行")
             print("  ℹ 默认连接: redis://127.0.0.1:6379/db5")
             print("  ℹ 下单默认关闭 (只读安全), 用菜单 [5] 可开启")
             print("  ⚠ 重启 miniQMT 后生效；无需 xtquant 连接")
+            input("\n按回车键继续...")
+
+        elif c == "7":
+            _set_trader_channel("gateway")
+            print("\n  ✓ 已保存 HTTP 网关通道；在服务管理 [x] 选择账号后端")
+            print("  重启主程序后生效；IPC 网关不要同时开启本机 IPC 开关")
             input("\n按回车键继续...")
 
         elif c == "4":
@@ -2578,6 +2804,13 @@ def cmd_xttrader_config(_args) -> int:
 # ---------------------------------------------------------------------------
 # 主菜单
 # ---------------------------------------------------------------------------
+def _console_release_version():
+    try:
+        return json.loads((PROJECT_ROOT / "release_version.json").read_text(encoding="utf-8"))["releaseVersion"]
+    except (OSError, ValueError, KeyError):
+        return "未标记版本"
+
+
 def cmd_menu(_args) -> int:
     """交互式中文菜单循环（由 miniqmt.bat 启动）。
 
@@ -2662,7 +2895,7 @@ def cmd_menu(_args) -> int:
         os.system("cls" if sys.platform == "win32" else "clear")
         print(SEPARATOR)
         if page == "main":
-            print("                  miniQMT 总控制台")
+            print(f"                  miniQMT 总控制台 · {_console_release_version()}")
         else:
             print(f"                  miniQMT 总控制台 · {PAGE_TITLES[page]}")
         print(SEPARATOR)
@@ -2704,6 +2937,9 @@ def cmd_menu(_args) -> int:
             print("   [g] 打开 web2.0 UI")
             print("   [h] 重启 xtquant_manager 服务")
             print("   [i] 查看 xtquant_manager 实时日志")
+            print("   [x] 网关账号后端配置 (预览 / 停机应用)")
+            print("   [y] 网关文件 IPC 诊断 (只读)")
+            print("   [z] 原 request_id 回执查询 (只读)")
             print()
             print("  [自动买入服务 miniqmt_autobuy]")
             print("   [j] 启动自动买入服务 (实盘，会真实下单)")
@@ -2717,7 +2953,7 @@ def cmd_menu(_args) -> int:
             print("  [数据源 & 交易通道配置]")
             print("   [n] Tushare Pro 数据源配置")
             print("   [o] 大QMT IPC Trader 配置")
-            print("   [p] XtTrader 通道总控 (miniQMT \\ IPC-Trader \\ RPC-Trader)")
+            print("   [p] XtTrader 通道总控 (直连 / HTTP 网关 / IPC / RPC)")
             print()
             print("  [交割单数据 (归因/对账)]")
             print("   [r] 数据库迁移 (建新表 + 扩展 trade_records)   ※需先停机")
@@ -2767,7 +3003,7 @@ def cmd_menu(_args) -> int:
                 time.sleep(1)
                 continue
         elif page == "services":
-            if choice not in tuple("defghijklmvw"):
+            if choice not in tuple("defghijklmvwxyz"):
                 print(f"\n[警告] 无效选择: {choice!r}")
                 time.sleep(1)
                 continue
@@ -2913,6 +3149,18 @@ def cmd_menu(_args) -> int:
             cmd_xqm_logs(None)
             pause_return()
 
+        elif choice == "x":
+            cmd_xqm_backend(None)
+            pause_return()
+
+        elif choice == "y":
+            cmd_xqm_ipc_status(None)
+            pause_return()
+
+        elif choice == "z":
+            cmd_xqm_request(None)
+            pause_return()
+
         # ---- 自动买入服务 ----
         elif choice == "j":
             print()
@@ -3009,7 +3257,8 @@ def cmd_status(_args) -> int:
 # CLI
 # ---------------------------------------------------------------------------
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="_launcher.py")
+    parser = argparse.ArgumentParser(prog="miniqmt.bat", description="miniQMT 总控制台")
+    parser.add_argument("--version", action="version", version=_console_release_version())
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("list")
@@ -3038,6 +3287,16 @@ def main() -> int:
     sub.add_parser("xqm-status")
     sub.add_parser("xqm-ui")
     sub.add_parser("xqm-log")
+    sp = sub.add_parser("xqm-backend", help="预览或停机应用本机网关账号后端")
+    sp.add_argument("--account", help="账号 ID；省略时交互选择")
+    sp.add_argument("--backend", choices=("ipc", "xttrader"))
+    sp.add_argument("--ipc-root", help="IPC 共享根目录（绝对路径）")
+    sp.add_argument("--apply", action="store_true", help="应用配置；默认仅预览")
+    sp = sub.add_parser("xqm-ipc-status", help="只读检查 IPC 心跳、账户及行情文件")
+    sp.add_argument("--account", help="省略时检查全部本地 IPC 账号")
+    sp = sub.add_parser("xqm-request", help="只读查询原请求回执，不重发委托")
+    sp.add_argument("--account", help="网关账号 ID")
+    sp.add_argument("--request-id", help="原 request_id")
     sub.add_parser("autobuy-start")
     sub.add_parser("autobuy-simulate")
     sub.add_parser("autobuy-stop")
@@ -3075,6 +3334,9 @@ def main() -> int:
         "xqm-status":    cmd_xqm_status,
         "xqm-ui":        cmd_xqm_ui,
         "xqm-log":       cmd_xqm_logs,
+        "xqm-backend":   cmd_xqm_backend,
+        "xqm-ipc-status": cmd_xqm_ipc_status,
+        "xqm-request":   cmd_xqm_request,
         "autobuy-start":  cmd_autobuy_start,
         "autobuy-simulate": cmd_autobuy_start_simulate,
         "autobuy-stop":   cmd_autobuy_stop,

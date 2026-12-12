@@ -235,6 +235,7 @@
       "modules": [
         "test.test_launcher_deployment",
         "test.test_launcher_menu_pages",
+        "test.test_launcher_xqm_ipc",
         "test.test_sector_launcher"
       ],
       "priority": "high"
@@ -314,6 +315,18 @@
         "test.test_grid_price_simulation"
       ],
       "priority": "high"
+    },
+    "xqm_ipc": {
+      "name": "XtQuantManager 文件IPC接入",
+      "description": "配置、持久防重、HTTP回报、主程序记账及独立进程闭环",
+      "modules": [
+        "test.test_xqm_ipc_backend",
+        "test.test_xqm_ipc_network",
+        "test.test_xqm_ipc_acceptance_20261212",
+        "test.test_ipc_audit_20261212",
+        "test.test_ipc_process_e2e"
+      ],
+      "priority": "critical"
     },
     "qmt_ipc_fallback": {
       "name": "大QMT文件IPC降级通道测试",
@@ -419,6 +432,7 @@
         "test.test_commission_estimate",
         "test.test_data_pipeline_e2e",
         "test.test_launcher_menu_pages",
+        "test.test_launcher_xqm_ipc",
         "test.test_positions_cache_invalidation",
         "test.test_snapshot_freshness",
         "test.test_runtime_optimization",

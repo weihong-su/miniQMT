@@ -47,7 +47,7 @@ except ImportError:
 class AccountConfig:
     """账号配置"""
     account_id: str
-    qmt_path: str
+    qmt_path: str = ""
     account_type: str = "STOCK"
     session_id: Optional[int] = None          # None = 随机生成
     call_timeout: float = 3.0                  # 普通调用超时
@@ -57,6 +57,18 @@ class AccountConfig:
     max_reconnect_attempts: int = 5             # 最大重连次数（超过后仍重试但不计次）
     ping_stock: str = "000001.SZ"              # 心跳探测使用的股票代码
     ping_staleness_threshold: float = 300.0    # 超过此秒数未成功 ping，触发例行真实探测
+    backend: str = "xttrader"
+    ipc_root: Optional[str] = None
+
+    def __post_init__(self):
+        if self.backend not in ('xttrader', 'ipc'):
+            raise ValueError('backend 仅允许 xttrader 或 ipc')
+        if self.backend == 'ipc':
+            import re
+            if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', str(self.account_id)):
+                raise ValueError('IPC 账号格式无效')
+        elif not self.qmt_path:
+            raise ValueError('xttrader 账号必须提供 qmt_path')
 
 
 class XtQuantAccount:
@@ -733,6 +745,8 @@ class XtQuantAccount:
         """返回账号状态快照"""
         return {
             "account_id": self.config.account_id,
+            "backend": "xttrader",
+            "capabilities": {"history": True, "requests": False, "instruments": True, "source": "xtdata"},
             "connected": self._connected,
             "reconnecting": self._reconnecting,
             "reconnect_attempts": self._reconnect_attempts,

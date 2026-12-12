@@ -2,6 +2,8 @@
 
 miniQMT 使用账号独立的 JSON 目录，与大 QMT 内置策略交换账户、行情、委托及成交。具备原生接口时，大 QMT 在模型交易主线程调用 `get_trade_detail_data`、`passorder`、`cancel` 和行情上下文，交易与行情不要求恢复 miniQMT 的 xttrader 直连权限。
 
+也可通过 [XtQuantManager 文件 IPC 接入](../xqm/guides/file-ipc.md) 使用 HTTP 网关统一管理：客户端选择 HTTP，网关账号配置 backend=ipc。
+
 ## 能力与适用范围
 
 | 项目 | 当前实现 |
@@ -42,6 +44,7 @@ C:\QuantIPC\
       processing\
       done\
       done_archive\
+      claims\
     cancel\
 ```
 

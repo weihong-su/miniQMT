@@ -47,6 +47,7 @@ class XtQuantServerConfig:
         # 止盈止损监控配置
         enable_stop_profit: bool = True,
         stop_loss_ratio: float = -0.075,
+        stop_profit_config: Optional[StopProfitConfig] = None,
     ):
         self.host = host
         self.port = port
@@ -65,6 +66,7 @@ class XtQuantServerConfig:
         # 止盈止损配置
         self.enable_stop_profit = enable_stop_profit
         self.stop_loss_ratio = stop_loss_ratio
+        self.stop_profit_config = stop_profit_config
 
     @property
     def use_tls(self) -> bool:
@@ -132,7 +134,7 @@ class XtQuantServer:
 
         # 启动止盈止损监控
         if self.config.enable_stop_profit:
-            sp_cfg = StopProfitConfig(
+            sp_cfg = self.config.stop_profit_config or StopProfitConfig(
                 enabled=True,
                 stop_loss_ratio=self.config.stop_loss_ratio,
             )

@@ -31,7 +31,9 @@ class TestStopProfitSignalFlow(TestBase):
 
     def setUp(self):
         super().setUp()
-        self.pm = PositionManager()
+        # 本套件只验证信号，不启动随后立即停止的后台同步任务。
+        with patch.object(PositionManager, "start_sync_thread"):
+            self.pm = PositionManager()
         # 停止同步线程，避免后台影响测试
         self.pm.stop_sync_thread()
 
@@ -693,7 +695,9 @@ class TestDynamicSignalGating(TestBase):
 
     def setUp(self):
         super().setUp()
-        self.pm = PositionManager()
+        # 本套件只验证信号，不启动随后立即停止的后台同步任务。
+        with patch.object(PositionManager, "start_sync_thread"):
+            self.pm = PositionManager()
         self.pm.stop_sync_thread()
 
         # 确保内存表包含止盈突破相关字段

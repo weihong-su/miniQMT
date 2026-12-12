@@ -68,6 +68,7 @@ class HealthMonitor:
 
         # 已注册断连回调的账号集合（lazy-register，首次检查时注册，防止重复）
         self._disconnect_cb_registered: set = set()
+        self._disconnect_cb_accounts = {}
 
         # 连续不健康计数（用于日志降级，避免永久失败账号刷屏）
         self._consecutive_unhealthy: Dict[str, int] = {}
@@ -165,11 +166,12 @@ class HealthMonitor:
             return  # 账号已被注销，忽略
 
         # ── 首次检查时，注册断连回调（lazy-register，确保只注册一次）──
-        if account_id not in self._disconnect_cb_registered:
+        if self._disconnect_cb_accounts.get(account_id) is not account:
             account.register_disconnect_callback(
-                lambda aid=account_id: self._on_disconnect(aid)
+                lambda aid=account_id, instance=account: self._on_account_disconnect(aid, instance)
             )
             self._disconnect_cb_registered.add(account_id)
+            self._disconnect_cb_accounts[account_id] = account
 
         # Level 0: 快速内存检查
         if account.is_healthy():
@@ -280,6 +282,13 @@ class HealthMonitor:
         last_time = self._last_reconnect_time.get(account_id, 0)
         elapsed = time.time() - last_time
         return elapsed >= self._reconnect_cooldown
+
+    def _on_account_disconnect(self, account_id, account):
+        try:
+            if self._manager.get_account(account_id) is account:
+                self._on_disconnect(account_id)
+        except AccountNotFoundError:
+            pass
 
     def _on_disconnect(self, account_id: str) -> None:
         """

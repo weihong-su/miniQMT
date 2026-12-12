@@ -2,7 +2,7 @@
 
 基于迅投 QMT API 的**无人值守量化交易系统**。
 
-当前发布版本：**v3.9.8（2026-12-03）**。本版完善网格 LIFO 资金占用一致性、大 QMT 执行器退避、IPC 单股停顿健康隔离与心跳独立展示、盘前快照等待及 Agent 技能集，详见[变更日志](changelog.md)。部署见 [IPC 指南](miniqmt/qmt-ipc-fallback.md)，界面含义见 [Web 前端](miniqmt/web-frontend.md)。
+当前发布版本：**v3.9.9（2026-12-12）**。本版增加 XtQuantManager 文件 IPC 后端、持久防重、HTTP 回报及控制台配置/诊断/回执入口，详见[变更日志](changelog.md)和[网关 IPC 指南](xqm/guides/file-ipc.md)。
 
 <div class="grid cards" markdown>
 

@@ -266,6 +266,11 @@ class StopProfitMonitor:
         if sp_flags and sp_flags.get(str(stock_code).split(".")[0], True) is False:
             return
 
+        if getattr(getattr(account, 'config', None), 'backend', None) == 'ipc':
+            current_price = self._ipc_trade_price(account, stock_code)
+            if current_price is None:
+                return
+
         # ——— 获取或创建持仓状态 ———
         with self._lock:
             if acc_id not in self._states:
@@ -345,6 +350,17 @@ class StopProfitMonitor:
     # ==================================================================
     # 信号检测（算法与 position_manager.py 保持一致）
     # ==================================================================
+
+    @staticmethod
+    def _ipc_trade_price(account, stock_code):
+        """IPC 自动策略必须取得可交易报价，账户快照价格仅供估值。"""
+        ticks = account.get_full_tick([stock_code])
+        tick = next((value for code, value in ticks.items()
+                     if code[:6] == stock_code[:6]), {})
+        price = tick.get("lastPrice", 0)
+        if tick.get("_tradable") is not True or not isinstance(price, (int, float)) or not math.isfinite(price) or price <= 0:
+            return None
+        return float(price)
 
     def _check_stop_loss(
         self, stock_code: str, cost_price: float, current_price: float,
@@ -517,6 +533,8 @@ class StopProfitMonitor:
             return
 
         current_price = info.get("current_price", 0)
+        if getattr(getattr(account, "config", None), "backend", None) == "ipc":
+            current_price = self._ipc_trade_price(account, stock_code)
         if not isinstance(current_price, (int, float)) or not math.isfinite(current_price) or current_price <= 0:
             return
 

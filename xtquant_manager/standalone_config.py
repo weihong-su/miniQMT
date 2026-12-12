@@ -40,11 +40,19 @@ LOGGER = logging.getLogger("xtquant_manager.standalone_config")
 class AccountEntry:
     """account_config.json 中的单个账号条目"""
     account_id: str
-    qmt_path: str
+    qmt_path: str = ""
     account_type: str = "STOCK"
+    backend: str = "xttrader"
+    ipc_root: Optional[str] = None
     call_timeout: float = 3.0
     reconnect_base_wait: float = 60.0
     max_reconnect_attempts: int = 5
+
+
+    def __post_init__(self):
+        from .account import AccountConfig
+        AccountConfig(account_id=self.account_id, qmt_path=self.qmt_path,
+                      backend=self.backend, ipc_root=self.ipc_root)
 
 
 @dataclass
@@ -199,7 +207,7 @@ def _load_accounts_from_account_config(manager_config_path: Optional[str] = None
     account_fields = set(AccountEntry.__dataclass_fields__)
     accounts = []
     for item in _account_items(data):
-        if not item.get("account_id") or not item.get("qmt_path"):
+        if not item.get("account_id") or (item.get('backend', 'xttrader') != 'ipc' and not item.get("qmt_path")):
             continue
         accounts.append(AccountEntry(**{k: v for k, v in item.items() if k in account_fields}))
 

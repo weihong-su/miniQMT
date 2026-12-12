@@ -67,7 +67,7 @@ miniqmt.bat                       # 打开交互式菜单（环境检查/配置�
 python scripts/_launcher.py menu  # 等效命令
 ```
 
-常用入口：`[7]`-`[9]` 启动账号并选择 web1.0/web2.0，`[d]`-`[i]` 管理 XtQuantManager，`[j]`-`[m]` 管理自动买入，`[v]` 以模拟模式启动自动买入，`[2]` → `[w]` 配置尾盘策略、预热和恢复任务，`[n]` 配置 Tushare，`[o]` 配置大QMT 文件 IPC，`[p]` 统一切换 xttrader 直连 / IPC / RPC 交易通道。
+常用入口：`[7]`-`[9]` 启动账号并选择 web1.0/web2.0，`[d]`-`[i]` 管理 XtQuantManager，`[j]`-`[m]` 管理自动买入，`[v]` 以模拟模式启动自动买入，`[2]` → `[w]` 配置尾盘策略、预热和恢复任务，`[n]` 配置 Tushare，`[o]` 配置大QMT 文件 IPC，`[p]` 统一切换 xttrader 直连 / HTTP 网关 / IPC / RPC；服务页 `[x]` 配置网关账号后端，`[y]` 只读检查 IPC，`[z]` 查询原请求回执。
 
 也可配置 `launcher.ini` 后双击 `launcher.bat` 直接拉起 `main.py`：
 
@@ -98,6 +98,17 @@ http://localhost:5000          # web1.0 (Flask)，随系统自动启动
 先启动目标账号 Flask 服务，在 **[2] 服务管理 → [w]** 中完成参数配置和缓存预热，再选择 [3] 模拟启动。尾盘默认 14:30 触发；状态区分“模拟选中”“委托提交”“成交确认”，模拟选股不会发送买入请求。只读预热可单独运行，不需要 Web 服务。
 
 常驻服务会定时补齐缓存、记录心跳，并在非交易时段维护自有库。需要自动恢复时，在尾盘页选择 [8] 注册当前 Windows 用户的恢复任务；[5] 人工停止后不会重新拉起，[9] 仅移除恢复任务。Windows 和 QMT 登录条件仍需满足。详见[自动买入说明](docs/site/miniqmt/autobuy.md#unattended-runtime)。
+
+### 通过 HTTP 网关接入文件 IPC
+
+在服务管理页使用 [x] 预览账号 backend=ipc 与 ipc_root，停止相关服务并核对未知请求后应用。[p] → [7] 选择 HTTP 网关，主程序不同时开启本机 IPC/RPC。
+
+```powershell
+.\miniqmt.bat xqm-ipc-status --account SIM_ACCOUNT
+.\miniqmt.bat xqm-request --account SIM_ACCOUNT --request-id ORIGINAL_REQUEST_ID
+```
+
+先更新大 QMT 执行器至 2026.12.12.1，再使用模拟账号验证；完整步骤见[网关 IPC 指南](docs/site/xqm/guides/file-ipc.md)。
 
 ### IPC 模式首次核对
 
