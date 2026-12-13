@@ -66,6 +66,21 @@ class TestSectorPipeline(unittest.TestCase):
         self.assertEqual(result["bought"], ["002371.SZ", "000333.SZ"])
         self.assertEqual(self.client.buy_sector.call_count, 2)
 
+    def test_rejections_are_distinct_from_submissions_and_no_selection(self):
+        self.client.buy_sector.return_value = (False, 200, {'success_count': 0})
+        result = self.app().run('test')
+        self.assertEqual(result['rejected'], ['002371.SZ', '000333.SZ'])
+        self.assertEqual(result['bought'], [])
+        self.assertEqual(result['empty_reason'], 'submission_rejected')
+
+    def test_mixed_submission_and_rejection_are_reported_separately(self):
+        self.client.buy_sector.side_effect = [(False, 200, {'success_count': 0}),
+                                              (True, 200, {'success_count': 1})]
+        result = self.app().run('test')
+        self.assertEqual(result['rejected'], ['002371.SZ'])
+        self.assertEqual(result['bought'], ['000333.SZ'])
+        self.assertNotIn('empty_reason', result)
+
     def test_simulation_never_submits_and_does_not_block_live(self):
         self.cfg.autobuy.simulation_mode = True
         self.assertEqual(len(self.app().run("test")["bought"]), 2)
@@ -287,6 +302,16 @@ class TestSectorProvider(unittest.TestCase):
         industry, _ = self.provider.load_sector_stock_mappings(sectors)
         self.assertEqual(industry["002371"], "880491")
         self.assertIn("tofile", self.adapter.block.call_args.kwargs)
+
+    def test_tdx_primary_industry_prefixes_match_index_definitions(self):
+        self.cfg.scan.tdxhy_cfg_path = os.path.join(self.tmp.name, 'tdxhy.cfg')
+        with open(self.cfg.scan.tdxhy_cfg_path, 'w', encoding='gbk') as stream:
+            stream.write('0|000001|T0205|||\n0|000002|T0206|||\n0|000003|T0207|||\n'
+                         '0|000004|T0208|||\n0|000005|T0301|||\n0|002567|T030204|||\n'
+                         '0|003016|T030302|||\n0|000006|T0304|||\n1|600519|T030501|||\n')
+        self.assertEqual(self.provider._load_industry_map(), {
+            '000002': '880344', '000003': '880350', '000004': '880351', '000005': '880355',
+            '002567': '880360', '003016': '880367', '000006': '880372', '600519': '880380'})
 
     def test_missing_industry_mapping_fails(self):
         self.adapter.client.get_report_file.return_value = {"chunksize": 0, "chunkdata": b""}

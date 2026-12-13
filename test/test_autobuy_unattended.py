@@ -253,6 +253,27 @@ class TestUnattendedRuntime(unittest.TestCase):
         self.runtime.reconcile()
         self.assertEqual(self.runtime.store.unresolved_attempts("UNIT_A"), [])
 
+    def test_reconcile_distinguishes_rejection_submission_and_confirmed_fill(self):
+        self.runtime.account = 'UNIT_A'
+        self.cfg.simulation_mode = False
+        day = self.now.date().isoformat()
+        for code, status in [('600000', 'unknown'), ('600001', 'submitted'), ('600002', 'submitted')]:
+            self.runtime.store.record_sector_attempt('UNIT_A', code, day, '14:30', False,
+                                                     status, {'request_id': code})
+        self.runtime.store.record_sector_attempt('UNIT_B', '600003', day, '14:30', False, 'rejected', {})
+        self.runtime.store.record_sector_attempt('UNIT_A', '600004', '2026-12-09', '14:30', False, 'rejected', {})
+        receipts = {'600000': {'state': 'rejected'}, '600001': {'state': 'submitted'},
+                    '600002': {'state': 'submitted', 'fill_state': 'filled'}}
+        self.client.get_automatic_request.side_effect = receipts.get
+        self.runtime.reconcile()
+        self.assertEqual(self.runtime.state['unknown_count'], 0)
+        self.assertEqual(self.runtime.state['rejected'], ['600000'])
+        self.assertEqual(self.runtime.state['confirmed'], ['600002'])
+        self.assertIsNone(self.runtime.prepare_buy('daily-14:30'))
+        self.assertEqual(self.runtime.state['rejected'], ['600000'])
+        self.assertEqual(self.runtime.state['last_result']['rejected'], ['600000'])
+        self.assertEqual(set(self.runtime.state['submitted']), {'600001', '600002'})
+
     def test_90_day_clock_covers_weekends_and_restarts(self):
         completed = set()
         def job(kind, slot, now):

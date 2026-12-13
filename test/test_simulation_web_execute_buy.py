@@ -18,7 +18,9 @@ L2 — Web API 模拟买入端到端测试
 import os
 import sys
 import sqlite3
+import tempfile
 import unittest
+from contextlib import closing
 from unittest.mock import MagicMock, patch
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -213,6 +215,69 @@ class TestWebExecuteBuySimulation(unittest.TestCase):
         with patch.object(config, "WEB_API_TOKEN", "unit-api-token"):
             response = self.client.get("/api/autobuy/requests/" + "a" * 64)
         self.assertIn(response.status_code, (401, 403))
+
+    def _same_database(self):
+        import db_migrate
+        import settlement_db
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = os.path.join(directory.name, 'trading.db')
+        writer = sqlite3.connect(path)
+        self.addCleanup(writer.close)
+        self.pm.conn.backup(writer)
+        self.assertTrue(settlement_db.ensure_schema(path))
+        db_migrate.apply_trade_records_extension(path, do_backup=False)
+        for setting in (patch.object(config, 'DB_PATH', path),
+                        patch.object(config, 'AUTOBUY_REQUEST_DB_TIMEOUT_SECONDS', 0.1),
+                        patch.object(self.pm, 'conn', writer)):
+            setting.start()
+            self.addCleanup(setting.stop)
+        return writer
+
+    def test_same_database_sector_submission_commits_before_ledger_and_replay(self):
+        from datetime import datetime
+        from autobuy.runtime import request_id
+        writer = self._same_database()
+        stamp = datetime(2026, 12, 10, 14, 30)
+        rid = request_id('test_a', '2026-12-10', '14:30', 'sector_pullback', '002567', True)
+        body = dict(strategy='custom_stock', stocks=['002567.SZ'], quantity=1,
+                    automatic_source='sector_pullback', account_id='test_a',
+                    signal_time=stamp.isoformat(), request_id=rid, simulation_mode=True)
+        with patch.object(config, 'ENABLE_AUTO_OPERATION', True), \
+             patch.object(config, 'is_trade_time', return_value=True), \
+             patch('settlement_db.get_account_id', return_value='test_a'), \
+             patch('autobuy.sector.execution.datetime', wraps=datetime) as clock:
+            clock.now.return_value = stamp
+            first = self.client.post('/api/actions/execute_buy', json=body)
+            self.assertEqual(first.status_code, 200, first.get_json())
+            self.assertFalse(writer.in_transaction)
+            balance = config.SIMULATION_BALANCE
+            second = self.client.post('/api/actions/execute_buy', json=body)
+            receipt = self.client.get('/api/autobuy/requests/' + rid).get_json()['data']
+        self.assertEqual(first.get_json()['success_count'], 1)
+        self.assertEqual(receipt['state'], 'submitted')
+        self.assertTrue(receipt['order_id'])
+        self.assertEqual(first.get_json()['orders'][0]['order_id'], receipt['order_id'])
+        self.assertEqual(second.get_json()['orders'][0]['order_id'], receipt['order_id'])
+        self.assertEqual(config.SIMULATION_BALANCE, balance)
+        with closing(sqlite3.connect(config.DB_PATH, timeout=0)) as reader:
+            rows = reader.execute("SELECT volume FROM trade_records_sim WHERE stock_code='002567.SZ'").fetchall()
+            self.assertEqual(rows, [(self._position('002567.SZ')['volume'],)])
+            reader.execute('BEGIN IMMEDIATE')
+
+    def test_failed_simulated_trade_rolls_back_and_releases_writer(self):
+        writer = self._same_database()
+        writer.execute("CREATE TRIGGER fail_sim BEFORE INSERT ON trade_records_sim "
+                       "BEGIN SELECT RAISE(ABORT, 'sim failure'); END")
+        balance = config.SIMULATION_BALANCE
+        with patch('settlement_db.log_event'):
+            self.assertFalse(self.pm.simulate_buy_position('002567.SZ', 100, 10.0))
+        self.assertFalse(writer.in_transaction)
+        self.assertEqual(config.SIMULATION_BALANCE, balance)
+        self.assertIsNone(self._position('002567.SZ'))
+        with closing(sqlite3.connect(config.DB_PATH, timeout=0)) as reader:
+            reader.execute('BEGIN IMMEDIATE')
+            self.assertEqual(reader.execute('SELECT count(*) FROM trade_records_sim').fetchone()[0], 0)
 
     def test_L2_sector_automatic_chain(self):
         """尾盘来源经过信号验证后，以自动策略标识完成模拟建仓。"""

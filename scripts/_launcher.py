@@ -2145,6 +2145,7 @@ def cmd_autobuy_status(_args) -> int:
     print(f"  下次任务 : {display(st.get('next_task'), '计算中')}")
     print(f"  模拟选中 : {st.get('simulated', [])}")
     print(f"  委托提交 : {st.get('submitted', [])}")
+    print(f"  委托拒绝 : {st.get('rejected', [])}")
     print(f"  成交确认 : {st.get('confirmed', [])}")
     print(f"  待核对数 : {st.get('unknown_count', 0)}")
     cache = st.get("cache") or {}

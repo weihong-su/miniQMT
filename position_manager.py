@@ -4431,6 +4431,7 @@ class PositionManager:
             commission, commission_rate = settlement_db.estimate_trade_cost(
                 amount, trade_type)
 
+            db_path = self.conn.execute('PRAGMA database_list').fetchone()[2]
             result = settlement_db.record_trade({
                 'stock_code': stock_code,
                 'stock_name': stock_name,
@@ -4446,7 +4447,7 @@ class PositionManager:
                 'strategy': strategy,
                 'is_simulation': True,
                 'time_source': settlement_db.TIME_SOURCE_LOCAL,
-            }, conn=self.conn)
+            }, db_path=db_path, conn=None if db_path else self.conn)
 
             if result in ('failed',):
                 logger.error(f"[模拟交易] 交易记录写入失败: {stock_code} {trade_type} {volume}")
@@ -4456,7 +4457,6 @@ class PositionManager:
 
         except Exception as e:
             logger.error(f"保存模拟交易记录时出错: {str(e)}")
-            self.conn.rollback()
             return False
 
     def _full_refresh_simulation_data(self):

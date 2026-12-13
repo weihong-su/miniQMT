@@ -180,6 +180,18 @@ class TestChanRuntime(unittest.TestCase):
         Path(second.scan.history_cache_path).write_bytes(b"corrupted")
         self.assertFalse(self.runtime.cache_ready())
 
+    def test_industry_mapping_change_invalidates_only_chan_cache(self):
+        from autobuy.sector.chan import scanner_configs
+        from autobuy.sector.provider import T_PREFIX_TO_880
+        with patch.dict(T_PREFIX_TO_880, {'T0302': '880367'}):
+            for cfg in scanner_configs(self.harness.sector):
+                self.ready(cfg)
+            self.assertTrue(self.runtime.cache_ready())
+        self.assertFalse(self.runtime.cache_ready())
+        parts = self.runtime.state['cache']['parts']
+        self.assertTrue(parts['尾盘板块共振']['ready'])
+        self.assertFalse(parts['缠论']['ready'])
+
     def test_changed_chan_parameters_invalidate_only_chan_cache(self):
         from autobuy.sector.chan import scanner_configs
         for cfg in scanner_configs(self.harness.sector):

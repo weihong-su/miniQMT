@@ -102,7 +102,7 @@ class AutoBuyApp:
         chosen = status.pop("chosen", [])
         decisions = status.pop("decisions", [])
         status.update(trigger=trigger, simulation_mode=self.cfg.simulation_mode,
-                      strategy="candidate_pool", bought=[])
+                      strategy="candidate_pool", bought=[], rejected=[])
         for code, ok, reason in decisions:
             self.store.record_decision(runtime.clock().isoformat(), code, ok,
                                        dict(reason, account=runtime.account))
@@ -121,6 +121,8 @@ class AutoBuyApp:
             if response.get("unknown"):
                 status["status"] = "submission_unknown"
                 break
+            if not success:
+                status["rejected"].append(code)
         return status
 
     def _run_candidate_once(self, trigger: str) -> None:

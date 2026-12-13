@@ -44,7 +44,7 @@ class SectorAutoBuy:
         summary = {"strategy": "sector_pullback", "strategy_label": strategy_label(self.cfg),
                    "selection_mode": self.cfg.scan.strategy_mode, "last_run": now.isoformat(),
                    "trigger": trigger, "simulation_mode": self.simulation,
-                   "candidates": 0, "checked": 0, "passed": 0, "bought": [],
+                   "candidates": 0, "checked": 0, "passed": 0, "bought": [], "rejected": [],
                    "selected_stocks": [], "status": "skipped_off_hours"}
         if slot is None or not trade_calendar.is_trading_day(now):
             return summary
@@ -146,11 +146,14 @@ class SectorAutoBuy:
                     account, code, day, slot, self.simulation, status, result)
                 if status in ("submitted", "simulated"):
                     summary["bought"].append(cand.xt_code)
+                elif status == "rejected":
+                    summary["rejected"].append(cand.xt_code)
                 if status == "unknown":
                     summary["status"] = "submission_unknown"
                     break
             if selected.selected and not summary["bought"] and "empty_reason" not in summary:
-                summary["empty_reason"] = "no_executable_selection"
+                summary["empty_reason"] = ("submission_rejected" if summary["rejected"]
+                                           and summary["status"] == "completed" else "no_executable_selection")
             return summary
         except Exception as exc:
             logger.exception("%s扫描或买入失败: %s", strategy_label(self.cfg), exc)

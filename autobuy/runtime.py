@@ -16,6 +16,7 @@ import time
 import config
 import trade_calendar
 from .locking import FileLock, process_token, read_json, write_json
+from .pool import normalize_code
 from .config import PHASE_LABELS, STATUS_LABELS, TASK_LABELS, DEPENDENCY_MESSAGES, canonical_source
 
 logger = logging.getLogger("autobuy.runtime")
@@ -41,7 +42,9 @@ def cache_signature(cfg):
     values = {key: scan[key] for key in keys}
     values.update(volume_multiplier=config.SECTOR_AUTOBUY_VOLUME_MULTIPLIER, adjustment="qfq")
     if cfg.scan.strategy_mode == "chan_f6b":
+        from .sector.provider import T_PREFIX_TO_880
         values["chan_f6b"] = vars(cfg.chan_f6b).copy()
+        values["industry_mapping"] = T_PREFIX_TO_880
     return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
 
@@ -98,7 +101,7 @@ class AutoBuyRuntime:
                       "selection_mode": self.selection_mode,
                       "simulation_mode": cfg.simulation_mode, "account": self.account,
                       "phase": "starting", "status": "starting", "last_run": None,
-                      "bought": [], "submitted": [], "simulated": [], "confirmed": [],
+                      "bought": [], "submitted": [], "simulated": [], "rejected": [], "confirmed": [],
                       "heartbeat_at": None, "last_progress_at": None,
                       "cache": {}, "dependency": "manual" if self.manual else "unverified"}
         self.instance_lock = FileLock(self.data_dir / ".autobuy.lock")
@@ -515,12 +518,15 @@ class AutoBuyRuntime:
             reasons = {"invalid_market_data": "缺乏有效当日行情，本轮不买入",
                        "no_eligible_signal": "无股票满足全部信号及可买条件",
                        "no_formula_match": "无股票命中公式", "selection_filtered": "候选经持仓/行业/范围等规则过滤",
+                       "submission_rejected": "委托被拒绝",
                        "market_gate_blocked": "大盘门禁未通过", "no_executable_selection": "入选股在提交前被保护规则拦截"}
             reason = reasons.get(result.get("empty_reason"), "已有入选结果" if result.get("bought") else "无可执行标的")
             logger.info("%s选股结束: 扫描=%s；公式候选=%s；入选=%s；大盘=%s；%s=%s；原因=%s；耗时=%ss",
                         label, result.get("checked", 0), result.get("candidates", 0), result.get("passed", 0),
                         gate_text, "模拟选中" if self.cfg.simulation_mode else "委托提交",
                         result.get("bought", []), reason, result.get("elapsed_seconds", 0))
+            if result.get("rejected"):
+                logger.warning("委托拒绝: %s", result["rejected"])
             analysis = (result.get("provider_stats") or {}).get("analysis", {})
             if analysis:
                 logger.info("筛选统计: 无效或过期=%s；公式未命中=%s；涨停过滤=%s；选择过滤=%s",
@@ -575,11 +581,13 @@ class AutoBuyRuntime:
             self.reconcile()
             with self.store._lock:
                 attempts = self.store.conn.execute(
-                    "SELECT status FROM sector_attempts WHERE account=? AND trade_date=? AND slot=? AND simulation=?",
+                    "SELECT status,stock_code FROM sector_attempts WHERE account=? AND trade_date=? AND slot=? AND simulation=?",
                     (self.account, self._context["day"], slot, int(self.cfg.simulation_mode))).fetchall()
             if attempts:
                 result = "submission_unknown" if any(row[0] == "unknown" for row in attempts) else "completed"
-                self.finish_buy({"status": result})
+                self.finish_buy({"status": result,
+                                 "bought": [code for status, code in attempts if status in ("submitted", "simulated")],
+                                 "rejected": [code for status, code in attempts if status == "rejected"]})
                 return None
             settings = state["settings"]
             if (settings.get("isMonitoring") is not True or settings.get("allowBuy") is not True
@@ -641,7 +649,11 @@ class AutoBuyRuntime:
         if result.get("status") is None:
             result["status"] = "completed"
         bought = result.get("bought", [])
+        rejected = result.get("rejected", [])
+        if rejected and not bought and result["status"] == "completed":
+            result["empty_reason"] = "submission_rejected"
         self.publish(bought=bought, simulated=bought if self.cfg.simulation_mode else [],
+                     rejected=[normalize_code(code) for code in rejected],
                      submitted=[] if self.cfg.simulation_mode else bought,
                      candidates=result.get("candidates"), checked=result.get("checked"),
                      passed=result.get("passed"), trigger=context["trigger"])
@@ -665,18 +677,23 @@ class AutoBuyRuntime:
                 self.store.resolve_attempt(self.account, row["stock_code"], row["trade_date"],
                                            row["slot"], record["state"], record)
         with self.store._lock:
-            submitted = self.store.conn.execute(
-                "SELECT * FROM sector_attempts WHERE account=? AND simulation=0 AND status='submitted' AND trade_date=?",
+            attempts = self.store.conn.execute(
+                "SELECT * FROM sector_attempts WHERE account=? AND simulation=0 "
+                "AND status IN ('submitted','rejected') AND trade_date=?",
                 (self.account, self.clock().strftime("%Y-%m-%d"))).fetchall()
+        rejected = sorted({row["stock_code"] for row in attempts if row["status"] == "rejected"})
         confirmed = []
-        for row in submitted:
+        for row in attempts:
+            if row["status"] != "submitted":
+                continue
             if self.stop_event.is_set() or time.monotonic() >= deadline:
                 break
             rid = json.loads(row["result"]).get("request_id")
             record = self.client.get_automatic_request(rid) if rid else None
             if record and record.get("fill_state") == "filled":
                 confirmed.append(row["stock_code"])
-        self.publish(unknown_count=len(self.store.unresolved_attempts(self.account)), confirmed=confirmed)
+        self.publish(unknown_count=len(self.store.unresolved_attempts(self.account)),
+                     rejected=rejected, confirmed=confirmed)
 
     def run_data_job(self, kind, slot, now=None):
         now = now or self.clock()

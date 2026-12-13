@@ -230,6 +230,16 @@ class TestConsoleLauncher(unittest.TestCase):
             self.assertTrue(launcher._autobuy_process_alive(4321, state))
         tasklist.assert_not_called()
 
+    def test_completed_job_displays_rejection_separately_from_fills(self):
+        write_json(launcher.AUTOBUY_STATUS, {
+            'phase': 'waiting', 'status': 'completed', 'last_task_kind': 'buy',
+            'submitted': ['600001'], 'rejected': ['600000'], 'confirmed': []})
+        launcher.cmd_autobuy_status(None)
+        text = self.output.getvalue()
+        self.assertIn("委托拒绝 : ['600000']", text)
+        self.assertIn("委托提交 : ['600001']", text)
+        self.assertIn('成交确认 : []', text)
+
     def test_status_has_meaningful_untriggered_and_dependency_text(self):
         write_json(launcher.AUTOBUY_STATUS, {
             "phase": "waiting", "status": "completed", "last_run": None,
