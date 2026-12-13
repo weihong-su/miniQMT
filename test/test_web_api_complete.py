@@ -1092,6 +1092,24 @@ class TestMonitor(WebAPITestBase):
 class TestDataManagement(WebAPITestBase):
     """测试数据管理接口"""
 
+    def test_failed_clear_releases_database_writer(self):
+        import tempfile
+        from contextlib import closing
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'web.db')
+            with closing(sqlite3.connect(path)) as writer, patch.object(web_server.data_manager, 'conn', writer):
+                writer.execute('CREATE TABLE trade_records(trade_time TEXT)')
+                writer.execute('INSERT INTO trade_records VALUES (?)', (datetime.now().isoformat(),))
+                writer.execute("CREATE TRIGGER fail_clear BEFORE DELETE ON trade_records "
+                               "BEGIN SELECT RAISE(ABORT, 'clear failure'); END")
+                writer.commit()
+                for route in ('/api/logs/clear', '/api/data/clear_buysell'):
+                    with self.subTest(route=route):
+                        self.assertEqual(self._post(route)[0].status_code, 500)
+                        with closing(sqlite3.connect(path, timeout=0)) as other:
+                            other.execute('BEGIN IMMEDIATE')
+                            self.assertEqual(other.execute('SELECT COUNT(*) FROM trade_records').fetchone()[0], 1)
+
     def test_01_clear_logs(self):
         """POST /api/logs/clear 清空当天日志"""
         resp, ms = self._post('/api/logs/clear')

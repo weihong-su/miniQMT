@@ -13,6 +13,7 @@
 import json
 import sqlite3
 import time
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timedelta
 
 import config
@@ -55,6 +56,14 @@ def _connect(db_path=None):
     return conn
 
 
+@contextmanager
+def write_transaction(shared):
+    db_path = shared.execute('PRAGMA database_list').fetchone()[2]
+    with closing(_connect(db_path)) if db_path else nullcontext(shared) as writer:
+        with nullcontext() if writer.in_transaction else writer:
+            yield writer
+
+
 # ============================== run_events ==============================
 
 def read_open_validation(db_path=None):
@@ -79,7 +88,7 @@ def read_open_validation(db_path=None):
 
 
 def log_event(event_type, level='INFO', detail=None, code=None,
-              order_id=None, trade_id=None, account=None, db_path=None):
+              order_id=None, trade_id=None, account=None, db_path=None, conn=None):
     """写一条运行事件。
 
     绝不抛异常 —— 它经常在异常处理路径里被调用，自己再炸会掩盖原始错误。
@@ -87,9 +96,8 @@ def log_event(event_type, level='INFO', detail=None, code=None,
     try:
         if detail is not None and not isinstance(detail, str):
             detail = json.dumps(detail, ensure_ascii=False, default=str)
-        conn = _connect(db_path)
-        try:
-            conn.execute(
+        with closing(_connect(db_path)) if conn is None else nullcontext(conn) as writer:
+            writer.execute(
                 "INSERT INTO run_events(account, event_time, level, event_type, "
                 "code, order_id, trade_id, detail) VALUES (?,?,?,?,?,?,?,?)",
                 (account or get_account_id(),
@@ -98,9 +106,8 @@ def log_event(event_type, level='INFO', detail=None, code=None,
                  str(order_id) if order_id is not None else None,
                  str(trade_id) if trade_id is not None else None,
                  detail))
-            conn.commit()
-        finally:
-            conn.close()
+            if conn is None:
+                writer.commit()
         return True
     except Exception as e:
         logger.warning(f"run_events 写入失败({event_type}): {e}")
@@ -717,6 +724,17 @@ def _has_extended_schema(conn, db_path):
     return ok
 
 
+def drop_trade_placeholder(conn, order_id, stock_code, trade_time, trade_id):
+    if order_id in (None, '') or str(trade_id) == f'ORDER_{order_id}':
+        return
+    base_code = str(stock_code or '').split('.')[0]
+    if base_code:
+        conn.execute(
+            'DELETE FROM trade_records WHERE trade_id=? AND date(trade_time)=date(?) '
+            'AND (stock_code=? OR stock_code LIKE ?)',
+            (f'ORDER_{order_id}', trade_time, base_code, base_code + '.%'))
+
+
 def record_trade(record, conn=None, db_path=None):
     """trade_records 的唯一写入口。
 
@@ -748,6 +766,10 @@ def record_trade(record, conn=None, db_path=None):
         else:
             is_sim = bool(record['is_simulation'])
         target = 'trade_records_sim' if is_sim else 'trade_records'
+
+        if not is_sim and record.get('placeholder_order_id') is not None:
+            drop_trade_placeholder(conn, record['placeholder_order_id'], record['stock_code'],
+                                   record.get('trade_time') or now_str, trade_id)
 
         if not _has_extended_schema(conn, db_path):
             # 迁移未跑：模拟表多半也不存在，统一降级到旧表旧列，先保证不丢数据
@@ -883,7 +905,7 @@ def record_trade(record, conn=None, db_path=None):
             'incoming_price': record.get('price'),
             'incoming_amount': record.get('amount'),
             'note': '唯一键不足以区分，已强制写入避免丢单；需检查 trade_id 语义',
-        }, db_path=db_path)
+        }, conn=conn)
 
         forced = dict(record)
         forced['row_status'] = 'active'
@@ -891,7 +913,7 @@ def record_trade(record, conn=None, db_path=None):
         forced['fill_ids'] = record.get('fill_ids') or trade_id
         forced['trade_id'] = f"{trade_id}#{datetime.now().strftime('%H%M%S%f')}"
         forced['trade_id_source'] = 'collision_suffixed'
-        return _insert_raw(conn, forced, now_str, owns_conn, db_path)
+        return _insert_raw(conn, forced, now_str, owns_conn)
     except Exception as e:
         logger.error(f"交易流水写入失败: 流水号={trade_id}, error={e}")
         try:
@@ -901,7 +923,7 @@ def record_trade(record, conn=None, db_path=None):
             pass
         log_event('trade_persist_failed', 'ERROR',
                   {'trade_id': trade_id, 'code': record.get('stock_code'),
-                   'error': str(e)}, db_path=db_path)
+                   'error': str(e)}, db_path=db_path, conn=None if owns_conn else conn)
         return 'failed'
     finally:
         if owns_conn and conn is not None:
@@ -956,7 +978,7 @@ def _is_same_deal(existing, record):
             and existing.get('trade_type') == record.get('trade_type'))
 
 
-def _insert_raw(conn, record, now_str, owns_conn, db_path=None):
+def _insert_raw(conn, record, now_str, owns_conn):
     """强制写入（带后缀 trade_id），用于键冲突但内容不同的场景。"""
     try:
         cols = ", ".join([
@@ -990,10 +1012,7 @@ def _insert_raw(conn, record, now_str, owns_conn, db_path=None):
         return 'inserted_collision_suffixed'
     except Exception as e:
         logger.error(f"强制写入仍失败: {e}")
-        log_event('trade_persist_failed', 'ERROR',
-                  {'trade_id': record.get('trade_id'), 'error': str(e)},
-                  db_path=db_path)
-        return 'failed'
+        raise
 
 
 def _insert_legacy(conn, record, trade_id, strategy, now_str, owns_conn):
@@ -1016,7 +1035,7 @@ def _insert_legacy(conn, record, trade_id, strategy, now_str, owns_conn):
         return 'legacy_inserted' if cur.rowcount else 'duplicate'
     except Exception as e:
         logger.error(f"交易流水降级写入失败: 流水号={trade_id}, error={e}")
-        return 'failed'
+        raise
 
 
 def _looks_like_short_order_id(trade_id):

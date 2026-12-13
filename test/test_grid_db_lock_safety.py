@@ -25,7 +25,8 @@ import sys
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from contextlib import closing
+from unittest.mock import Mock, patch
 
 import sqlite3
 
@@ -148,6 +149,37 @@ class TestNestedTransactionAtomicity(unittest.TestCase):
             "SELECT COUNT(*) c FROM grid_orders_scoped WHERE order_id=?", ('1745879042',)
         ).fetchone()['c']
         self.assertEqual(n, 0, "回滚后委托记录仍在 → 内层commit已落库")
+
+    def test_standalone_grid_order_failure_releases_writer(self):
+        session_id = self.db.create_grid_session(_session_payload('301085.SZ'))
+        self.db.conn.execute("CREATE TRIGGER fail_order BEFORE INSERT ON grid_orders_scoped "
+                             "BEGIN SELECT RAISE(ABORT, 'order failure'); END")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'order failure'):
+            self.db.create_grid_order(dict(order_id='123', session_id=session_id, stock_code='301085.SZ',
+                                           side='BUY', requested_volume=100, expected_price=10))
+        with closing(sqlite3.connect(self.db_path, timeout=0)) as other:
+            other.execute('BEGIN IMMEDIATE')
+        self.assertFalse(self.db.conn.in_transaction)
+
+    def test_failed_template_save_releases_writer(self):
+        self.db.conn.execute("CREATE TRIGGER fail_template BEFORE INSERT ON grid_config_templates "
+                             "BEGIN SELECT RAISE(ABORT, 'template failure'); END")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'template failure'):
+            self.db.save_grid_template(dict(_session_payload('301085.SZ'), is_default=True))
+        with closing(sqlite3.connect(self.db_path, timeout=0)) as other:
+            other.execute('BEGIN IMMEDIATE')
+
+    def test_failed_session_replacement_rolls_back_and_releases_writer(self):
+        payload = _session_payload('301085.SZ')
+        session_id = self.db.create_grid_session(payload)
+        self.db.conn.execute("CREATE TRIGGER fail_session BEFORE INSERT ON grid_trading_sessions "
+                             "BEGIN SELECT RAISE(ABORT, 'session failure'); END")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'session failure'):
+            self.db.create_grid_session(payload)
+        with closing(sqlite3.connect(self.db_path, timeout=0)) as other:
+            other.execute('BEGIN IMMEDIATE')
+            status = other.execute('SELECT status FROM grid_trading_sessions WHERE id=?', (session_id,))
+            self.assertEqual(status.fetchone()[0], 'active')
 
     def test_a3_full_rollback_on_ledger_failure(self):
         """A3: 落账中途失败时，成交明细/会话汇总必须整体回滚，不留半截数据。
@@ -634,6 +666,19 @@ class TestRecordTradeCommitOwnership(unittest.TestCase):
                                                  do_backup=False)
         settlement_db._SCHEMA_CACHE.clear()
         self.settlement_db = settlement_db
+        db_config = patch.object(config, 'DB_PATH', self.db_path)
+        db_config.start()
+        self.addCleanup(db_config.stop)
+        connect = settlement_db._connect
+
+        def no_wait(db_path=None):
+            conn = connect(db_path)
+            conn.execute('PRAGMA busy_timeout=0')
+            return conn
+
+        connections = patch.object(settlement_db, '_connect', no_wait)
+        connections.start()
+        self.addCleanup(connections.stop)
 
     def tearDown(self):
         self.settlement_db._SCHEMA_CACHE.clear()
@@ -667,22 +712,110 @@ class TestRecordTradeCommitOwnership(unittest.TestCase):
             shared.rollback()
             shared.close()
 
-    def test_e2_executor_commits_after_record_trade(self):
-        """E2: _save_trade_record 调用 record_trade 后必须提交共享连接。
-
-        漏提交 → data_manager 共享连接持锁 → 全库写入 database is locked。
-        """
-        import inspect
+    def _executor(self):
         from trading_executor import TradingExecutor
-        src = inspect.getsource(TradingExecutor._save_trade_record)
-        idx = src.find('record_trade(record, conn=self.conn)')
-        self.assertGreater(idx, 0, "未找到 record_trade 调用点")
-        after = src[idx:idx + 600]
-        self.assertIn(
-            'self.conn.commit()', after,
-            "record_trade(conn=self.conn) 之后没有 commit → "
-            "写事务悬在 data_manager 共享连接上，全库写入将持续 locked"
-        )
+        executor = TradingExecutor.__new__(TradingExecutor)
+        executor.conn = sqlite3.connect(self.db_path, timeout=0)
+        self.addCleanup(executor.conn.close)
+        executor.data_manager = Mock(conn=executor.conn)
+        executor.data_manager.get_stock_name.return_value = '亚康股份'
+        executor.order_cache = {}
+        return executor
+
+    def _deal(self):
+        return dict(order_id=123, traded_id='DEAL_123', stock_code='301085.SZ', order_type=23,
+                    traded_volume=200, traded_price=70.34, traded_time='20260914132933')
+
+    def test_e2_executor_commits_after_record_trade(self):
+        executor = self._executor()
+        for _ in range(2):
+            self.assertTrue(executor.record_live_deal_after_confirmation(self._deal()))
+            self.assertFalse(executor.conn.in_transaction)
+            with closing(sqlite3.connect(self.db_path, timeout=0)) as other:
+                other.execute('BEGIN IMMEDIATE')
+                self.assertEqual(other.execute('SELECT trade_id FROM trade_records').fetchall(), [('DEAL_123',)])
+
+    def test_live_callback_preserves_data_manager_transaction(self):
+        executor = self._executor()
+        executor.conn.execute('BEGIN')
+        executor.conn.execute('SELECT count(*) FROM trade_records').fetchone()
+        with closing(sqlite3.connect(self.db_path, timeout=0)) as other:
+            other.execute('CREATE TABLE concurrent_write(id INTEGER)')
+        self.assertTrue(executor.record_live_deal_after_confirmation(self._deal()))
+        self.assertTrue(executor.conn.in_transaction)
+        with closing(sqlite3.connect(self.db_path, timeout=0)) as other:
+            other.execute('BEGIN IMMEDIATE')
+            self.assertEqual(other.execute('SELECT trade_id FROM trade_records').fetchall(), [('DEAL_123',)])
+
+    def test_failed_live_insert_releases_writer_before_failure_audit(self):
+        executor = self._executor()
+        executor.conn.execute("CREATE TRIGGER fail_trade BEFORE INSERT ON trade_records "
+                              "BEGIN SELECT RAISE(ABORT, 'trade failure'); END")
+        self.assertFalse(executor.record_live_deal_after_confirmation(self._deal()))
+        with closing(sqlite3.connect(self.db_path, timeout=0)) as other:
+            other.execute('BEGIN IMMEDIATE')
+            self.assertEqual(other.execute('SELECT count(*) FROM trade_records').fetchone()[0], 0)
+            self.assertEqual(other.execute('SELECT event_type FROM run_events').fetchall(),
+                             [('trade_persist_failed',)])
+
+    def test_collision_audit_does_not_compete_with_trade_writer(self):
+        record = self._record()
+        self.assertEqual(self.settlement_db.record_trade(record), 'inserted')
+        record['amount'] += 1
+        self.assertEqual(self.settlement_db.record_trade(record), 'inserted_collision_suffixed')
+        with closing(sqlite3.connect(self.db_path, timeout=0)) as other:
+            other.execute('BEGIN IMMEDIATE')
+            self.assertEqual(other.execute('SELECT count(*) FROM trade_records').fetchone()[0], 2)
+            self.assertEqual(other.execute('SELECT event_type FROM run_events').fetchall(),
+                             [('deal_key_collision',)])
+
+    def test_failed_position_cost_backfill_releases_writer(self):
+        from data_manager import DataManager
+        manager = DataManager.__new__(DataManager)
+        manager.conn = sqlite3.connect(self.db_path)
+        self.addCleanup(manager.conn.close)
+        manager.conn.execute('CREATE TABLE positions(cost_price REAL, base_cost_price REAL)')
+        manager.conn.execute('INSERT INTO positions VALUES (10, NULL)')
+        manager.conn.execute("CREATE TRIGGER fail_cost BEFORE UPDATE ON positions "
+                             "BEGIN SELECT RAISE(ABORT, 'cost failure'); END")
+        manager.conn.commit()
+        manager._migrate_legacy_schema()
+        with closing(sqlite3.connect(self.db_path, timeout=0)) as other:
+            other.execute('BEGIN IMMEDIATE')
+            self.assertIsNone(other.execute('SELECT base_cost_price FROM positions').fetchone()[0])
+
+    def test_failed_stop_profit_update_releases_writer(self):
+        from position_manager import PositionManager
+        manager = PositionManager.__new__(PositionManager)
+        manager.sync_lock = threading.Lock()
+        manager.memory_conn_lock = threading.Lock()
+        manager._increment_data_version = Mock()
+        manager.memory_conn = sqlite3.connect(':memory:')
+        manager.conn = sqlite3.connect(self.db_path)
+        for conn in (manager.memory_conn, manager.conn):
+            self.addCleanup(conn.close)
+            conn.execute('CREATE TABLE positions(stock_code TEXT, stop_profit_enabled INTEGER)')
+            conn.execute("INSERT INTO positions VALUES ('301085.SZ', 1)")
+            conn.commit()
+        manager.conn.execute("CREATE TRIGGER fail_update BEFORE UPDATE ON positions "
+                             "BEGIN SELECT RAISE(ABORT, 'update failure'); END")
+        manager.set_stop_profit_enabled('301085.SZ', False)
+        manager._increment_data_version.assert_called_once()
+        with closing(sqlite3.connect(self.db_path, timeout=0)) as other:
+            other.execute('BEGIN IMMEDIATE')
+            self.assertEqual(other.execute('SELECT stop_profit_enabled FROM positions').fetchone()[0], 1)
+
+    def test_failed_live_insert_keeps_placeholder(self):
+        executor = self._executor()
+        executor.conn.execute("INSERT INTO trade_records(stock_code, trade_time, trade_id) "
+                              "VALUES ('301085.SZ', '2026-09-14 13:29:33', 'ORDER_123')")
+        executor.conn.commit()
+        executor.conn.execute("CREATE TRIGGER fail_trade BEFORE INSERT ON trade_records "
+                              "BEGIN SELECT RAISE(ABORT, 'trade failure'); END")
+        self.assertFalse(executor.record_live_deal_after_confirmation(self._deal()))
+        with closing(sqlite3.connect(self.db_path, timeout=0)) as other:
+            other.execute('BEGIN IMMEDIATE')
+            self.assertEqual(other.execute('SELECT trade_id FROM trade_records').fetchall(), [('ORDER_123',)])
 
     def test_e3_shared_conn_released_after_commit(self):
         """E3: 按 E2 的修复方式提交后，其它连接必须能立刻拿到写锁。"""

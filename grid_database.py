@@ -9,6 +9,7 @@
 
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Optional, List, Dict
 import config
@@ -494,6 +495,16 @@ class DatabaseManager:
         self.conn.commit()
         logger.info("网格交易表初始化完成")
 
+    @contextmanager
+    def _write_transaction(self):
+        with self.lock:
+            if self.conn.in_transaction:
+                yield
+                return
+            with self.conn:
+                self.conn.execute('BEGIN IMMEDIATE')
+                yield
+
     def create_grid_session(self, session_data: dict) -> int:
         """创建网格会话
 
@@ -530,8 +541,7 @@ class DatabaseManager:
         logger.debug(f"[网格库] create_grid_session: 开始创建会话 stock_code={stock_code}")
         logger.debug(f"[网格库] create_grid_session: session_data={session_data}")
 
-        with self.lock:
-            should_commit = not self.conn.in_transaction
+        with self._write_transaction():
             cursor = self.conn.cursor()
 
             # 检查是否已存在active session
@@ -576,8 +586,6 @@ class DatabaseManager:
                 session_data.get('risk_level', 'moderate'),
                 session_data.get('template_name')
             ))
-            if should_commit:
-                self.conn.commit()
             session_id = cursor.lastrowid
             logger.info(f"[网格库] 创建成功 session_id={session_id}, stock_code={stock_code}")
             return session_id
@@ -598,8 +606,7 @@ class DatabaseManager:
         if invalid_fields:
             raise ValueError(f"update_grid_session: 非法字段名 {invalid_fields}，拒绝执行以防 SQL 注入")
 
-        with self.lock:
-            should_commit = not self.conn.in_transaction
+        with self._write_transaction():
             set_clause = ', '.join([f"{k}=?" for k in updates.keys()])
             values = list(updates.values()) + [session_id]
 
@@ -609,24 +616,19 @@ class DatabaseManager:
                 SET {set_clause}, updated_at=CURRENT_TIMESTAMP
                 WHERE id=?
             """, values)
-            if should_commit:
-                self.conn.commit()
             logger.debug(f"[网格库] update_grid_session: 更新完成 session_id={session_id}, affected_rows={cursor.rowcount}")
 
     def stop_grid_session(self, session_id: int, reason: str):
         """停止网格会话"""
         logger.info(f"[网格库] session_id={session_id}, reason={reason}")
 
-        with self.lock:
-            should_commit = not self.conn.in_transaction
+        with self._write_transaction():
             cursor = self.conn.cursor()
             cursor.execute("""
                 UPDATE grid_trading_sessions
                 SET status=?, stop_time=?, stop_reason=?, updated_at=CURRENT_TIMESTAMP
                 WHERE id=?
             """, ('stopped', datetime.now().isoformat(), reason, session_id))
-            if should_commit:
-                self.conn.commit()
             logger.debug(f"[网格库] stop_grid_session: 停止完成 session_id={session_id}, affected_rows={cursor.rowcount}")
 
     def get_all_grid_sessions(self) -> list:
@@ -684,8 +686,7 @@ class DatabaseManager:
                    f"stock_code={trade_data.get('stock_code')}, trade_type={trade_data.get('trade_type')}")
         logger.debug(f"[网格库] record_grid_trade: trade_data={trade_data}")
 
-        with self.lock:
-            should_commit = not self.conn.in_transaction
+        with self._write_transaction():
             cursor = self.conn.cursor()
             cursor.execute("""
                 INSERT INTO grid_trades
@@ -709,8 +710,6 @@ class DatabaseManager:
                 trade_data.get('grid_center_before'),
                 trade_data.get('grid_center_after')
             ))
-            if should_commit:
-                self.conn.commit()
             trade_id = cursor.lastrowid
             logger.info(f"[网格库] 记录成功 id={trade_id}, session_id={trade_data.get('session_id')}, "
                        f"trade_type={trade_data.get('trade_type')}, volume={trade_data.get('volume')}, amount={trade_data.get('amount')}")
@@ -738,16 +737,13 @@ class DatabaseManager:
             'cancel_requested_at': order_data.get('cancel_requested_at'),
         }
         data['trading_date'] = grid_order_date(data['submitted_at'])
-        with self.lock:
-            should_commit = not self.conn.in_transaction
+        with self._write_transaction():
             columns = list(data)
             self.conn.execute(
                 'INSERT INTO grid_orders_scoped (' + ','.join(columns) + ') VALUES (' +
                 ','.join('?' for _ in columns) +
                 ') ON CONFLICT(trading_date, stock_code, order_id) DO NOTHING',
                 [data[name] for name in columns])
-            if should_commit:
-                self.conn.commit()
 
     def update_grid_order(self, order_id: str, updates: dict, stock_code=None, trading_date=None) -> None:
         """按完整身份更新委托；身份不唯一时拒绝猜测。"""
@@ -760,20 +756,17 @@ class DatabaseManager:
             raise ValueError(f"update_grid_order: 非法字段名 {invalid_fields}")
         if not updates:
             return
-        with self.lock:
+        with self._write_transaction():
             row = self.get_grid_order(order_id, stock_code, trading_date)
             if row is None:
                 return
             if row['status'] == 'filled' and updates.get('status', 'filled') != 'filled':
                 logger.warning(f"[网格库] 已成交委托忽略状态回退 委托号={order_id}, 新状态={updates.get('status')}")
                 return
-            should_commit = not self.conn.in_transaction
             self.conn.execute(
                 'UPDATE grid_orders_scoped SET ' + ','.join(name + '=?' for name in updates) +
                 ', updated_at=CURRENT_TIMESTAMP WHERE trading_date=? AND stock_code=? AND order_id=?',
                 list(updates.values()) + [row['trading_date'], row['stock_code'], str(order_id)])
-            if should_commit:
-                self.conn.commit()
 
     def get_grid_order(self, order_id: str, stock_code=None, trading_date=None):
         """读取唯一匹配；调用方可提供证券代码与交易日限制范围。"""
@@ -811,8 +804,7 @@ class DatabaseManager:
         """在同一数据库记录原始冲突证据，避免清理当前错误后失去审计线索。"""
         from db_migrate import DDL_RUN_EVENTS
         import json
-        with self.lock:
-            should_commit = not self.conn.in_transaction
+        with self._write_transaction():
             self.conn.execute(DDL_RUN_EVENTS)
             self.conn.execute(
                 "INSERT INTO run_events(account,event_time,level,event_type,order_id,detail) "
@@ -820,8 +812,6 @@ class DatabaseManager:
                 (config.ACCOUNT_CONFIG.get('account_id'), datetime.now().isoformat(),
                  'WARNING', 'grid_order_conflict', str(order_id),
                  json.dumps(detail, ensure_ascii=False)))
-            if should_commit:
-                self.conn.commit()
 
     def get_open_grid_orders(self) -> list:
         """恢复未终结订单，保留每条记录的完整身份。"""
@@ -1281,7 +1271,7 @@ class DatabaseManager:
 
     def save_grid_template(self, template_data: dict) -> int:
         """保存网格配置模板"""
-        with self.lock:
+        with self._write_transaction():
             cursor = self.conn.cursor()
 
             # 如果设置为默认模板,先取消其他默认模板
@@ -1321,7 +1311,6 @@ class DatabaseManager:
                 template_data.get('description', ''),
                 template_data.get('is_default', False)
             ))
-            self.conn.commit()
             return cursor.lastrowid
 
     def get_grid_template(self, template_name: str):
@@ -1358,7 +1347,7 @@ class DatabaseManager:
 
         引用保护: 拒绝删除正在被活跃网格会话引用的模板，防止悬空引用。
         """
-        with self.lock:
+        with self._write_transaction():
             # 检查是否有活跃会话正在引用此模板
             cursor = self.conn.cursor()
             cursor.execute("""
@@ -1378,11 +1367,10 @@ class DatabaseManager:
             cursor.execute("""
                 DELETE FROM grid_config_templates WHERE template_name=?
             """, (template_name,))
-            self.conn.commit()
 
     def increment_template_usage(self, template_name: str):
         """增加模板使用次数"""
-        with self.lock:
+        with self._write_transaction():
             cursor = self.conn.cursor()
             cursor.execute("""
                 UPDATE grid_config_templates
@@ -1391,7 +1379,6 @@ class DatabaseManager:
                     updated_at = CURRENT_TIMESTAMP
                 WHERE template_name = ?
             """, (datetime.now().isoformat(), template_name))
-            self.conn.commit()
             logger.debug(f"模板使用统计已更新: {template_name}")
 
     def init_risk_level_templates(self):

@@ -1426,11 +1426,9 @@ def clear_logs():
         today = datetime.now().strftime('%Y-%m-%d')
         
         # 执行清空当天日志的操作
-        cursor = data_manager.conn.cursor()
-        # 修改SQL，添加日期过滤条件
-        cursor.execute("DELETE FROM trade_records WHERE DATE(trade_time) = ?", (today,))
-        affected_rows = cursor.rowcount
-        data_manager.conn.commit()
+        with settlement_db.write_transaction(data_manager.conn) as writer:
+            cursor = writer.execute("DELETE FROM trade_records WHERE DATE(trade_time) = ?", (today,))
+            affected_rows = cursor.rowcount
         
         logger.info(f"已清除当天({today})的交易记录，共{affected_rows}条")
         
@@ -1476,9 +1474,8 @@ def clear_buysell_data():
     """清空买入/卖出数据"""
     try:
         # 清空交易记录
-        cursor = data_manager.conn.cursor()
-        cursor.execute("DELETE FROM trade_records")
-        data_manager.conn.commit()
+        with settlement_db.write_transaction(data_manager.conn) as writer:
+            writer.execute("DELETE FROM trade_records")
         
         return jsonify({
             'status': 'success',

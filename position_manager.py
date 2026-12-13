@@ -4955,12 +4955,10 @@ class PositionManager:
 
             # SQLite 持久化
             try:
-                with self.sync_lock:
-                    db_cursor = self.conn.cursor()
-                    db_cursor.execute(
+                with self.sync_lock, settlement_db.write_transaction(self.conn) as writer:
+                    writer.execute(
                         "UPDATE positions SET stop_profit_enabled=? WHERE stock_code=?",
                         (flag, stock_code))
-                    self.conn.commit()
             except Exception as e:
                 logger.error(f"{stock_code} stop_profit_enabled 持久化到 SQLite 失败: {e}")
 

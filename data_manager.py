@@ -862,6 +862,7 @@ class DataManager:
 
             self.conn.commit()
         except Exception as e:
+            self.conn.rollback()
             logger.error(f"DB迁移失败（不影响运行,但会持续报字段缺失）: {e}")
 
     # quick_check 报告里定位受损 B-tree 的行格式: "Tree 3 page 528 cell 49: ..."
