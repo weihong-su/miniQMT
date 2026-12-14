@@ -86,3 +86,47 @@ def build_account_valuation(account, positions, quotes, *, now=None, is_trade_ti
     except (KeyError, TypeError, ValueError, OverflowError):
         pass
     return result
+
+
+def build_open_account_valuation(account, positions, quotes, *, target_time,
+                                 window_end, now=None):
+    """开盘财务使用当日定盘参考价；不改变连续交易行情的时效门槛。"""
+    now = now or datetime.now()
+    result = build_account_valuation(account, positions, quotes, now=now,
+                                     is_trade_time=False)
+    try:
+        values = [account[key] for key in
+                  ('total_asset', 'available', 'frozen_cash', 'market_value')]
+        if any(isinstance(value, bool) or not math.isfinite(float(value))
+               or float(value) < 0 for value in values):
+            raise ValueError('账户金额无效')
+        if not target_time <= now < window_end:
+            raise ValueError('已超出开盘采样窗口')
+        source = _time(account.get('timestamp'))
+        future = config.QMT_IPC_TIMESTAMP_FUTURE_TOLERANCE_SECONDS
+        if (source is None or not target_time <= source < window_end
+                or (source - now).total_seconds() > future
+                or (now - source).total_seconds() > config.QMT_IPC_SNAPSHOT_MAX_AGE_SECONDS):
+            raise ValueError('账户来源时间不属于有效开盘观测')
+        for position in positions:
+            if isinstance(position['volume'], bool):
+                raise ValueError('持仓数量无效')
+            if float(position['volume']) == 0:
+                continue
+            code = str(position['stock_code']).split('.')[0]
+            quote = quotes.get(code) or quotes.get(str(position['stock_code']))
+            stamp = _time(quote.get('time') or quote.get('timetag')) if isinstance(quote, dict) else None
+            if (stamp is None or not target_time <= stamp < window_end
+                    or (stamp - now).total_seconds() > future
+                    or isinstance(quote.get('lastPrice'), bool)):
+                raise ValueError('持仓缺少当日定盘参考行情')
+        if result['status'] == 'unavailable':
+            return result
+        tolerance = config.SETTLEMENT_ASSET_IDENTITY_TOLERANCE
+        valid = (abs(result['broker_identity_diff']) <= tolerance
+                 and abs(result['quote_identity_diff']) <= tolerance)
+        result.update(status='consistent' if valid else 'unexplained',
+                      reason='开盘两路估值一致' if valid else '开盘财务字段尚未同步')
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        result.update(status='unavailable', reason=str(exc))
+    return result

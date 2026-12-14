@@ -384,89 +384,42 @@ class TestIpcStaleQuoteHealthIsolationAndGrace(unittest.TestCase):
 
 
 class TestPremarketIpcOpenSnapshotWait(unittest.TestCase):
-    """P2-3: 盘前开盘快照等待 >=09:25 账户快照，避免跨集合竞价定盘边界错位。"""
+    """旧兼容等待函数只负责来源时间，不代表开盘财务已经通过。"""
 
-    def test_waits_for_post_auction_snapshot_then_takes_once(self):
-        import settlement_db
-        snaps = [
-            {"timestamp": "2026-12-02 09:24:49", "account_id": "25105132"},
-            {"timestamp": "2026-12-02 09:25:06", "account_id": "25105132"},
-        ]
-        pm = types.SimpleNamespace(
-            qmt_trader=types.SimpleNamespace(
-                position_snapshot_valid=True,
-                _read_account_snapshot=Mock(side_effect=snaps),
-            )
-        )
-        times = [
-            datetime(2026, 12, 2, 9, 25, 5),   # _take_open_snapshot_with_retry start
-            datetime(2026, 12, 2, 9, 25, 5),   # wait deadline calc
-            datetime(2026, 12, 2, 9, 25, 5),   # wait loop remaining
-            datetime(2026, 12, 2, 9, 25, 7),   # after take_snapshot
-        ]
-        real_sleep = time.sleep
-        caller_tid = threading.get_ident()
-        sleeps = []
-
-        def scoped_sleep(sec):
-            if threading.get_ident() == caller_tid:
-                sleeps.append(sec)
-            else:
-                real_sleep(sec)
-
+    def test_legacy_wait_returns_after_post_auction_source(self):
+        pm = types.SimpleNamespace(qmt_trader=types.SimpleNamespace(
+            _read_account_snapshot=Mock(side_effect=[
+                {"timestamp": "2026-12-02 09:24:49"},
+                {"timestamp": "2026-12-02 09:25:06"}])))
+        start = datetime(2026, 12, 2, 9, 25)
         with patch.object(config, "ENABLE_SIMULATION_MODE", False), \
              patch.object(config, "ENABLE_QMT_IPC_FALLBACK", True), \
-             patch.object(config, "PREMARKET_IPC_OPEN_SNAPSHOT_WAIT_SECONDS", 35.0), \
-             patch.object(config, "PREMARKET_IPC_OPEN_SNAPSHOT_POLL_SECONDS", 2.0), \
              patch.object(premarket_sync, "datetime") as clock, \
-             patch.object(premarket_sync.time, "sleep", side_effect=scoped_sleep), \
-             patch.object(settlement_db, "take_snapshot", return_value=(3, True)) as take:
-            clock.now.side_effect = times
-            result = premarket_sync._take_open_snapshot_with_retry(pm)
-
-        self.assertEqual(result, (3, True, True))
-        self.assertEqual(take.call_count, 1)
-        self.assertEqual(len(sleeps), 1)
+             patch.object(premarket_sync.time, "sleep") as sleep:
+            clock.now.return_value = start + timedelta(seconds=5)
+            premarket_sync._wait_for_ipc_post_auction_account_snapshot(
+                pm, start, start + timedelta(minutes=5))
         self.assertEqual(pm.qmt_trader._read_account_snapshot.call_count, 2)
+        self.assertEqual(sleep.call_count, 1)
 
-    def test_wait_times_out_gracefully_and_still_takes_snapshot(self):
+    def test_legacy_wait_timeout_does_not_write_a_snapshot(self):
         import settlement_db
-        pm = types.SimpleNamespace(
-            qmt_trader=types.SimpleNamespace(
-                position_snapshot_valid=True,
-                _read_account_snapshot=Mock(return_value={"timestamp": "2026-12-02 09:24:49"}),
-            )
-        )
-        times = [
-            datetime(2026, 12, 2, 9, 25, 5),
-            datetime(2026, 12, 2, 9, 25, 5),
-            datetime(2026, 12, 2, 9, 25, 5),
-            datetime(2026, 12, 2, 9, 25, 41),  # 超过 35 秒上限
-            datetime(2026, 12, 2, 9, 25, 41),
-        ]
-        real_sleep = time.sleep
-        caller_tid = threading.get_ident()
-        sleeps = []
-
-        def scoped_sleep(sec):
-            if threading.get_ident() == caller_tid:
-                sleeps.append(sec)
-            else:
-                real_sleep(sec)
-
+        pm = types.SimpleNamespace(qmt_trader=types.SimpleNamespace(
+            _read_account_snapshot=Mock(return_value={"timestamp": "2026-12-02 09:24:49"})))
+        start = datetime(2026, 12, 2, 9, 25)
         with patch.object(config, "ENABLE_SIMULATION_MODE", False), \
              patch.object(config, "ENABLE_QMT_IPC_FALLBACK", True), \
              patch.object(config, "PREMARKET_IPC_OPEN_SNAPSHOT_WAIT_SECONDS", 35.0), \
-             patch.object(config, "PREMARKET_IPC_OPEN_SNAPSHOT_POLL_SECONDS", 2.0), \
              patch.object(premarket_sync, "datetime") as clock, \
-             patch.object(premarket_sync.time, "sleep", side_effect=scoped_sleep), \
-             patch.object(settlement_db, "take_snapshot", return_value=(3, True)) as take:
-            clock.now.side_effect = times
-            result = premarket_sync._take_open_snapshot_with_retry(pm)
-
-        self.assertEqual(result, (3, True, True))
-        self.assertEqual(take.call_count, 1)
-        self.assertEqual(len(sleeps), 1)
+             patch.object(premarket_sync.time, "sleep") as sleep, \
+             patch.object(settlement_db, "take_snapshot") as take:
+            clock.now.side_effect = [start + timedelta(seconds=5),
+                                    start + timedelta(seconds=5),
+                                    start + timedelta(seconds=41)]
+            premarket_sync._wait_for_ipc_post_auction_account_snapshot(
+                pm, start, start + timedelta(minutes=5))
+        self.assertEqual(sleep.call_count, 1)
+        take.assert_not_called()
 
 
 class TestLogCleanupProtectionAndErrorHandling(unittest.TestCase):

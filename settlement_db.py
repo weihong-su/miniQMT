@@ -329,11 +329,10 @@ def write_equity_snapshot(position_manager, snapshot_type,
     observed_at = recorded_at
     diff = None if None in (total_asset, market_value, cash) else (
         total_asset - cash - (frozen_cash or 0.0) - market_value)
-    # 告警关闭时不做额外复查：复查只为给告警补充证据，纯属额外柜台查询 + 0.2 秒等待。
-    # 差额本身照常计算并落库，identity_diff / validation_status 语义不变。
+    # 财务复核独立于告警静音；开盘 IPC 的新源快照确认由盘前任务负责。
     identity_alert = _cfg('ENABLE_ASSET_IDENTITY_ALERT', True)
     observations = []
-    for _ in range(_cfg('SETTLEMENT_ASSET_RECHECK_COUNT', 1) if identity_alert else 0):
+    for _ in range(_cfg('SETTLEMENT_ASSET_RECHECK_COUNT', 1)):
         if diff is None or abs(diff) <= identity_tolerance:
             break
         observations.append(dict(total_asset=total_asset, market_value=market_value,
@@ -1060,6 +1059,172 @@ def record_trade_with_retry(record, retries=3, db_path=None):
 
 
 # ============================== 调度 ==============================
+
+def _open_trade_cursor(conn, snapshot_date):
+    """读取当前账号当日成交流水水位，等待阶段与最终事务都核对。"""
+    row = conn.execute(
+        "SELECT COUNT(*), COALESCE(MAX(id),0) FROM trade_records "
+        "WHERE (account=? OR account IS NULL) AND "
+        "substr(replace(trade_time,'T',' '),1,10)=?",
+        (get_account_id(), snapshot_date)).fetchone()
+    return tuple(row)
+
+
+def read_open_trade_cursor(snapshot_date):
+    """在等待首份有效账户快照前建立成交水位。"""
+    with closing(_connect()) as conn:
+        return _open_trade_cursor(conn, snapshot_date)
+
+
+def collect_open_snapshot(position_manager, raw, *, target_time, window_end,
+                          now, quotes=None):
+    """固定一次 IPC 账户读取；内存行情只提供定盘估值，不替代柜台金额。"""
+    import math
+    from copy import deepcopy
+    from asset_valuation import _time, build_open_account_valuation
+
+    def number(value):
+        if isinstance(value, bool) or not math.isfinite(float(value)):
+            raise ValueError('开盘字段不是有限数值')
+        return float(value)
+
+    if not isinstance(raw, dict) or str(raw.get('account_id')) != get_account_id():
+        raise ValueError('开盘账户不匹配')
+    account = dict(account_id=get_account_id(), timestamp=raw['timestamp'],
+                   total_asset=number(raw['total_asset']),
+                   available=number(raw['available']), frozen_cash=number(raw['frozen']),
+                   market_value=number(raw['market_value']))
+    if (account['total_asset'] <= 0 or any(account[key] < 0 for key in
+            ('available', 'frozen_cash', 'market_value')) or
+            _is_partial_asset(account['total_asset'], account['market_value'],
+                              account['available'], account['frozen_cash'],
+                              config.SETTLEMENT_ASSET_IDENTITY_TOLERANCE)):
+        raise ValueError('开盘账户金额不完整')
+    if not isinstance(raw.get('positions'), list):
+        raise ValueError('开盘持仓列表不可用')
+    quote_error = None
+    ipc_root = getattr(position_manager.qmt_trader, 'ipc_root', None)
+    if quotes is None and ipc_root is not None:
+        from qmt_ipc_data import IpcSnapshotUnavailable, read_snapshot
+        try:
+            quote_snapshot = read_snapshot(ipc_root, get_account_id(), 'quotes.json',
+                                           config.QMT_IPC_QUOTE_MAX_AGE_SECONDS)
+            quotes = {_norm_code(code): value for code, value in quote_snapshot['quotes'].items()}
+        except IpcSnapshotUnavailable as exc:
+            quotes, quote_error = {}, str(exc)
+    reference = deepcopy(quotes if quotes is not None else
+                         position_manager.data_manager.get_cached_quotes() or {})
+    with closing(_connect()) as conn:
+        metadata = {_norm_code(row[0]): row[1] for row in conn.execute(
+            "SELECT stock_code,base_cost_price FROM positions")}
+        cursor = _open_trade_cursor(conn, target_time.strftime('%Y-%m-%d'))
+    positions, codes = [], set()
+    for item in raw['positions']:
+        code = _norm_code(item.get('stock'))
+        volume, available = number(item['volume']), number(item['available'])
+        if (not code or not code.isdigit() or len(code) != 6 or code in codes or
+                not volume.is_integer() or not available.is_integer() or
+                volume < 0 or not 0 <= available <= volume):
+            raise ValueError('开盘持仓代码或数量无效')
+        codes.add(code)
+        if not volume:
+            continue
+        quote = reference.get(code) or reference.get(str(item['stock'])) or {}
+        quote_price, stamp = _num(quote.get('lastPrice')), _time(quote.get('time') or quote.get('timetag'))
+        quoted = (quote_price is not None and math.isfinite(quote_price) and quote_price > 0
+                  and not isinstance(quote.get('lastPrice'), bool) and stamp is not None
+                  and target_time <= stamp < window_end
+                  and (stamp - now).total_seconds() <= config.QMT_IPC_TIMESTAMP_FUTURE_TOLERANCE_SECONDS)
+        price = quote_price if quoted else number(item.get('market_price', 0))
+        market_value = volume * price if quoted else number(item.get('market_value', volume * price))
+        if price < 0 or market_value < 0:
+            raise ValueError('开盘持仓估值无效')
+        cost = number(item.get('cost', 0))
+        positions.append(dict(stock_code=code, stock_name=item.get('name') or code,
+            volume=int(volume), available=int(available), cost_price=cost,
+            base_cost_price=metadata.get(code, cost), current_price=price,
+            market_value=market_value,
+            profit_ratio=(price / cost - 1) * 100 if cost > 0 else None,
+            position_asof=raw['timestamp']))
+    valuation = build_open_account_valuation(account, positions, reference,
+        target_time=target_time, window_end=window_end, now=now)
+    if quote_error:
+        valuation['reason'] = quote_error
+    account['valuation'] = valuation
+    signature = (account['available'], account['frozen_cash'],
+                 tuple(sorted((p['stock_code'], p['volume']) for p in positions)), cursor)
+    return dict(account=account, positions=positions, quotes=reference,
+                raw_snapshot=deepcopy(raw), source_time=raw['timestamp'], observed_at=now.isoformat(),
+                signature=signature, trade_cursor=cursor)
+
+
+def _existing_open_snapshot(conn, snapshot_date):
+    rows = conn.execute(
+        "SELECT COUNT(*) FROM position_snapshot WHERE account=? "
+        "AND snapshot_date=? AND snapshot_type='open'",
+        (get_account_id(), snapshot_date)).fetchone()[0]
+    equity = conn.execute(
+        "SELECT validation_status,market_value FROM account_equity_daily "
+        "WHERE account=? AND date=? AND snapshot_type='open'",
+        (get_account_id(), snapshot_date)).fetchone()
+    if not equity and not rows:
+        return None
+    valid = bool(equity and equity[0] == 'valid' and
+                 (rows or abs(equity[1] or 0) <= config.SETTLEMENT_ASSET_IDENTITY_TOLERANCE))
+    return rows, bool(equity), valid
+
+
+def read_existing_open_snapshot(snapshot_date, db_path=None):
+    """已有基准直接沿用；不因重启或手动同步覆盖历史证据。"""
+    with closing(_connect(db_path)) as conn:
+        return _existing_open_snapshot(conn, snapshot_date)
+
+
+def write_open_snapshot(candidate, confirmed, db_path=None):
+    """一次事务写入固定候选的持仓、净值与审计；已有任何开盘基准都不覆盖。"""
+    account = get_account_id()
+    day = candidate['observed_at'][:10]
+    info, positions = candidate['account'], candidate['positions']
+    confirmed = bool(confirmed and info['valuation']['status'] == 'consistent')
+    recorded_at = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    try:
+        with closing(_connect(db_path)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = _existing_open_snapshot(conn, day)
+            if existing is not None:
+                logger.info(f"开盘基准已存在，保留原始记录: 日期={day}")
+                return existing
+            if _open_trade_cursor(conn, day) != candidate['trade_cursor']:
+                confirmed = False
+                candidate['quality_reason'] = '最终写入前成交流水已变化'
+            status = 'valid' if confirmed else 'pending_review'
+            diff = info['total_asset'] - info['available'] - info['frozen_cash'] - info['market_value']
+            conn.executemany(
+                "INSERT INTO position_snapshot(account,snapshot_date,snapshot_type,code,"
+                "stock_name,volume,available,cost_price,base_cost_price,current_price,"
+                "market_value,profit_ratio,source,recorded_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                [(account, day, SNAPSHOT_OPEN, p['stock_code'], p['stock_name'], p['volume'],
+                  p['available'], p['cost_price'], p['base_cost_price'], p['current_price'],
+                  p['market_value'], p['profit_ratio'], 'qmt_ipc', recorded_at) for p in positions])
+            conn.execute(
+                "INSERT INTO account_equity_daily(account,date,snapshot_type,total_asset,"
+                "market_value,cash,frozen_cash,source,recorded_at,identity_diff,"
+                "validation_status,observed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (account, day, SNAPSHOT_OPEN, info['total_asset'], info['market_value'],
+                 info['available'], info['frozen_cash'], 'qmt_api', recorded_at, diff,
+                 status, candidate['observed_at']))
+            if not log_event('asset_valuation_diagnostic', 'INFO',
+                    dict(snapshot_type=SNAPSHOT_OPEN, date=day, valuation=info['valuation'],
+                         validation_status=status, reason=candidate.get('quality_reason')),
+                    account=account, db_path=db_path, conn=conn):
+                raise RuntimeError('开盘审计写入失败')
+        logger.info(f"开盘基准已写入: 日期={day}, 持仓={len(positions)}, "
+                    f"财务状态={status}, 来源时间={candidate['source_time']}")
+        return len(positions), True, confirmed
+    except Exception as exc:
+        logger.error(f"开盘基准事务写入失败: {exc}")
+        return -1, False, False
+
 
 def take_snapshot(position_manager, snapshot_type, snapshot_date=None, db_path=None):
     """写一组完整快照（持仓 + 净值）。返回 (持仓行数, 净值是否成功)。

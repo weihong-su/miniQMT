@@ -236,12 +236,94 @@ def _wait_for_ipc_post_auction_account_snapshot(position_manager, target_time, w
         remaining = (deadline - now).total_seconds()
         if remaining <= 0:
             if waited:
-                logger.warning("等待 09:25 后 IPC 账户快照超时，按当前最新快照继续拍开盘快照")
+                logger.warning("首次等待 09:25 后 IPC 账户快照超时，继续在盘前窗口内核验财务")
             return
         if not waited:
             logger.info(f"IPC 账户快照早于 {target_time.strftime('%H:%M:%S')}，短暂等待集合竞价后快照刷新(上限{max_wait:.0f}秒)")
             waited = True
         time.sleep(min(poll, remaining))
+
+
+def _take_ipc_open_snapshot(position_manager, start, end):
+    """只在开盘窗口评估新源快照；等待时不持有数据库事务或持仓锁。"""
+    import settlement_db
+    from qmt_ipc_data import source_timestamp
+
+    existing = settlement_db.read_existing_open_snapshot(start.strftime('%Y-%m-%d'))
+    if existing is not None:
+        logger.info("开盘基准已存在，保留原始数据及财务状态")
+        return existing
+    initial_cursor = settlement_db.read_open_trade_cursor(start.strftime('%Y-%m-%d'))
+    _wait_for_ipc_post_auction_account_snapshot(position_manager, start, end)
+    first, accepted, reference = None, None, None
+    last_source, stable = None, 0
+    confirmed = False
+    reason = '窗口内未取得合格开盘快照'
+    required = max(1, config.PREMARKET_OPEN_STABLE_SAMPLES)
+    poll = config.PREMARKET_IPC_OPEN_SNAPSHOT_POLL_SECONDS
+    if poll <= 0:
+        poll = config.PREMARKET_SNAPSHOT_RETRY_SECONDS
+    logger.info(f"开始开盘财务复核: 需要{required}份不同源时间的连续合格快照")
+    while datetime.now() < end:
+        now = datetime.now()
+        try:
+            raw = position_manager.qmt_trader._read_account_snapshot()
+            source = source_timestamp(raw.get('timestamp'))
+            if (start.timestamp() <= source < end.timestamp()
+                    and source <= now.timestamp() + config.QMT_IPC_TIMESTAMP_FUTURE_TOLERANCE_SECONDS
+                    and now.timestamp() - source <= config.QMT_IPC_SNAPSHOT_MAX_AGE_SECONDS
+                    and (last_source is None or source > last_source)):
+                candidate = settlement_db.collect_open_snapshot(position_manager, raw,
+                    target_time=start, window_end=end, now=now, quotes=reference)
+                last_source = source
+                valuation = candidate['account']['valuation']
+                if not settlement_db.log_event('open_snapshot_observation', 'INFO',
+                        dict(source_time=candidate['source_time'],
+                             observed_at=candidate['observed_at'],
+                             account=candidate['account'], positions=candidate['positions'],
+                             raw_snapshot=candidate['raw_snapshot'], quotes=candidate['quotes'])):
+                    reason = '原始开盘观测审计失败'
+                    break
+                if candidate['trade_cursor'] != initial_cursor:
+                    reason = '等待首份有效账户快照期间成交流水已变化'
+                    break
+                first = first or candidate
+                if candidate['signature'] != first['signature']:
+                    reason = '等待期间现金、冻结资金、持仓数量或成交流水发生变化'
+                    break
+                if reference is None and valuation['status'] != 'unavailable':
+                    reference = candidate['quotes']
+                if valuation['status'] == 'consistent':
+                    tolerance = config.SETTLEMENT_ASSET_IDENTITY_TOLERANCE
+                    if (accepted is None or
+                            any(abs(candidate['account'][key] - accepted['account'][key]) > tolerance
+                                for key in ('total_asset', 'market_value'))):
+                        accepted, stable = candidate, 1
+                    else:
+                        stable += 1
+                    if stable >= required:
+                        confirmed = True
+                        reason = '不同源时间的开盘财务观测已连续通过'
+                        break
+                else:
+                    accepted, stable = None, 0
+                    reason = valuation['reason']
+        except Exception as exc:
+            accepted, stable = None, 0
+            reason = str(exc)
+            logger.debug(f"开盘观测暂不可用，窗口内继续等待: {exc}")
+        remaining = (end - datetime.now()).total_seconds()
+        if remaining <= 0:
+            break
+        time.sleep(min(poll, remaining))
+    selected = accepted if confirmed else first
+    if selected is None:
+        logger.warning(f"开盘基准不可用: {reason}")
+        return -1, False, False
+    selected['quality_reason'] = reason
+    if not confirmed:
+        logger.warning(f"开盘基准保留待复核: {reason}")
+    return settlement_db.write_open_snapshot(selected, confirmed)
 
 
 def _take_open_snapshot_with_retry(position_manager):
@@ -253,6 +335,10 @@ def _take_open_snapshot_with_retry(position_manager):
     end = start + timedelta(minutes=config.PREMARKET_SYNC_TIME["compensation_window_minutes"])
     if not start <= now < end:
         return -1, False, False
+    reader = getattr(getattr(position_manager, 'qmt_trader', None), '_read_account_snapshot', None)
+    if (not config.ENABLE_SIMULATION_MODE and config.ENABLE_QMT_IPC_FALLBACK
+            and callable(reader)):
+        return _take_ipc_open_snapshot(position_manager, start, end)
     _wait_for_ipc_post_auction_account_snapshot(position_manager, start, end)
     while True:
         rows, equity_ok = settlement_db.take_snapshot(position_manager, settlement_db.SNAPSHOT_OPEN)
@@ -430,7 +516,8 @@ def perform_premarket_sync():
                 notify = logger.info if snap_complete else logger.warning
                 notify(f"{'✓' if snap_complete else '⚠'} 开盘快照: 持仓{snap_rows}只, "
                        f"净值{'成功' if snap_equity_ok else '失败'}, "
-                       f"基准{'完整' if snap_complete else '不可用或不完整'}")
+                       f"基准{'完整' if snap_complete else '待复核或不完整'}, "
+                       f"财务状态={settlement_db.read_open_validation()['status']}")
             except Exception as e:
                 logger.error(f"✗ 开盘快照失败: {str(e)}")
                 results['errors'].append(f"开盘快照失败: {str(e)}")

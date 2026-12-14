@@ -215,7 +215,7 @@ class TestEquitySnapshot(SettlementDBTestBase):
         self.assertIn('50000', events[0]['detail'])
 
     def test_identity_alert_disabled_logs_nothing_but_keeps_diff(self):
-        """开关关闭时只落 identity_diff，不写 WARNING 级事件、不做额外复查。"""
+        """告警关闭时仍保留差额与财务复核，不写告警事件。"""
         pm = FakePositionManager(account_info=self._info(150000, 60000, 40000, 0))
         with patch.object(sdb.config, 'ENABLE_ASSET_IDENTITY_ALERT', False, create=True):
             self.assertTrue(sdb.write_equity_snapshot(

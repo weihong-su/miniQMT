@@ -217,7 +217,7 @@ if not config.is_trade_time():
 
 每日 9:25 自动重新初始化 xtquant 连接（`ENABLE_PREMARKET_XTQUANT_REINIT = True`），确保交易日开盘前连接就绪。
 
-在 IPC 实盘模式下，步骤 `[9/10] 开盘快照` 拍快照前若发现 `account.json` 时间戳早于 `09:25:00`，会按 `PREMARKET_IPC_OPEN_SNAPSHOT_POLL_SECONDS`（默认 2 秒）短暂轮询等待集合竞价定盘后的新快照（上限 `PREMARKET_IPC_OPEN_SNAPSHOT_WAIT_SECONDS = 35` 秒且不越过盘前补偿窗口），减少跨定盘边界采样带来的开盘净值差额；超时后告警并继续按当前快照落库。
+在 IPC 实盘模式下，步骤 `[9/10] 开盘快照` 在既定 09:25—09:30 窗口内按 `PREMARKET_IPC_OPEN_SNAPSHOT_POLL_SECONDS`（默认 2 秒）等待新源快照。账户总资产与“可用 + 冻结 + 持仓市值”、当日定盘行情估值均须在 1 元容差内，默认连续 `PREMARKET_OPEN_STABLE_SAMPLES = 2` 份不同源时间的合格观测确认，以首份合格观测作为基准并保留真实来源时间。重复读取同一文件不累计确认；等待期间资金、数量或成交流水变化时保留待复核。首次与后续观测写入 `run_events`，最终持仓、净值和审计成对提交，已有开盘基准不覆盖。窗口截止仍未通过时保存首份有效原始观测为 `pending_review`。财务复核独立于告警开关，定盘参考价校验与连续交易的 15 秒行情门槛分别执行。
 
 ---
 

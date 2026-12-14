@@ -111,7 +111,8 @@ C:\QuantIPC\
 | `QMT_IPC_READ_RETRIES` | 5 | 瞬态共享 / 访问冲突的额外读取次数（线性退避 `delay × (attempt + 1)`，总窗口约 300ms） |
 | `QMT_IPC_READ_RETRY_DELAY_SECONDS` | 0.02 秒 | 额外读取退避基数 |
 | `QMT_IPC_SESSION_TRANSITION_GRACE_SECONDS` | 10 秒 | 开盘 / 午盘切换过渡期：仍拒绝旧报价，但不计通道失败、日志降级 |
-| `PREMARKET_IPC_OPEN_SNAPSHOT_WAIT_SECONDS` | 35 秒 | 盘前开盘快照等待 `>=09:25` 账户快照的上限 |
+| `PREMARKET_IPC_OPEN_SNAPSHOT_WAIT_SECONDS` | 35 秒 | 初步等待 `>=09:25` 账户快照的上限；其后财务复核继续使用完整盘前窗口 |
+| `PREMARKET_OPEN_STABLE_SAMPLES` | 2 份 | 开盘基准所需不同源时间的连续合格财务观测数 |
 | `PREMARKET_IPC_OPEN_SNAPSHOT_POLL_SECONDS` | 2 秒 | 等待集合竞价后账户快照的轮询间隔 |
 | `QMT_IPC_RECONNECT_MAX_INTERVAL_SECONDS` | 300 秒 | 完整重连失败的退避上限 |
 | `QMT_IPC_HEALTH_PROBE_INTERVAL_SECONDS` | 5 秒 | 独立恢复探测间隔 |

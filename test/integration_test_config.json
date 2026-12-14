@@ -471,7 +471,8 @@
         "test.test_backfill_trade_records",
         "test.test_commission_estimate",
         "test.test_data_pipeline_e2e",
-        "test.test_snapshot_freshness"
+        "test.test_snapshot_freshness",
+        "test.test_open_snapshot_quality"
       ]
     }
   },

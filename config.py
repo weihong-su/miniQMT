@@ -570,6 +570,7 @@ QMT_IPC_PREFLIGHT_LEAD_SECONDS = 300.0  # 盘前同步前提前检查生产端�
 PREMARKET_SNAPSHOT_RETRY_SECONDS = 15.0  # 仅在既定盘前补偿窗口内重试不完整开盘快照
 PREMARKET_IPC_OPEN_SNAPSHOT_WAIT_SECONDS = 35.0  # IPC 开盘快照等待新一份 >=09:25 账户快照的最大秒数
 PREMARKET_IPC_OPEN_SNAPSHOT_POLL_SECONDS = 2.0  # IPC 开盘快照轮询等待间隔(秒)
+PREMARKET_OPEN_STABLE_SAMPLES = 2  # 开盘基准须由不同源时间的连续合格快照确认
 
 # ======================= 大QMT RPC Fallback（xtquant_big_convert）=======================
 # xttrader 降级替代方案：通过 Redis/ZMQ/MySQL RPC 远程驱动大QMT内置Python执行交易。
@@ -875,7 +876,7 @@ SETTLEMENT_SNAPSHOT_HEALTH_LOOKBACK = 7      # 快照完整性回溯天数
 # 恒等式 total_asset = cash + frozen_cash + market_value 的容差（元）。
 # 差额说明账户含非股票资产项（逆回购/理财/未交收资金），归因时必须排除。
 SETTLEMENT_ASSET_IDENTITY_TOLERANCE = 1.0
-# 恒等式告警开关（False=不告警、不做额外复查，identity_diff 仍照常计算落库）。
+# 恒等式告警开关（False=不告警；财务复核独立执行，差额与质量照常落库）。
 # 关闭原因：柜台 market_value 字段长期陈旧，差额无法靠本系统消除，告警持续刷屏。
 # 重新开启会把 WARNING 日志与 run_events(asset_identity_mismatch, ERROR) 一并恢复。
 ENABLE_ASSET_IDENTITY_ALERT = False
