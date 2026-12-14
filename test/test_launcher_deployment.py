@@ -607,7 +607,11 @@ class TestDetectRunningWebPort(unittest.TestCase):
 
 class TestPortInUse(unittest.TestCase):
     def test_free_port_reports_not_in_use(self):
-        self.assertFalse(_launcher._is_port_in_use(59999))
+        import socket
+        # 持有系统动态分配的非监听端口，避免固定端口占用或释放后被抢占。
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            self.assertFalse(_launcher._is_port_in_use(reserved.getsockname()[1]))
 
     def test_listening_port_reports_in_use(self):
         import socket

@@ -7,6 +7,8 @@ from pathlib import Path
 import os
 import sqlite3
 import tempfile
+import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -137,14 +139,30 @@ class TestOpenSnapshotFlow(unittest.TestCase):
             conn.executemany("INSERT INTO positions VALUES (?,?)",
                              [("001306", 57.11), ("300792", 23.29), ("603466", 16.48)])
         db_migrate.migrate_settlement_schema(self.db, do_backup=False)
-        for name, value in (("DB_PATH", self.db), ("ENABLE_SIMULATION_MODE", False),
-                            ("ENABLE_QMT_IPC_FALLBACK", True), ("ENABLE_ASSET_IDENTITY_ALERT", False),
-                            ("PREMARKET_IPC_OPEN_SNAPSHOT_POLL_SECONDS", 2.0),
-                            ("PREMARKET_OPEN_STABLE_SAMPLES", 2)):
-            item = patch.object(config, name, value, create=True)
+        self.owner_thread = threading.get_ident()
+        self.real_sleep, self.real_time = time.sleep, time.time
+        settings = SimpleNamespace(**{name: value for name, value in vars(config).items()
+                                      if not name.startswith("__")})
+        settings.ENABLE_SIMULATION_MODE = False
+        settings.ENABLE_QMT_IPC_FALLBACK = True
+        settings.ENABLE_ASSET_IDENTITY_ALERT = False
+        settings.PREMARKET_IPC_OPEN_SNAPSHOT_POLL_SECONDS = 2.0
+        settings.PREMARKET_OPEN_STABLE_SAMPLES = 2
+        for module in (premarket_sync, sdb):
+            item = patch.object(module, "config", settings)
             item.start()
             self.addCleanup(item.stop)
-        item = patch.object(sdb, "get_account_id", return_value=ACCOUNT)
+        original_connect, original_account = sdb._connect, sdb.get_account_id
+        def connect(db_path=None):
+            if db_path is None and threading.get_ident() == self.owner_thread:
+                db_path = self.db
+            return original_connect(db_path)
+        item = patch.object(sdb, "_connect", side_effect=connect)
+        item.start()
+        self.addCleanup(item.stop)
+        item = patch.object(sdb, "get_account_id", side_effect=lambda:
+                            ACCOUNT if threading.get_ident() == self.owner_thread
+                            else original_account())
         item.start()
         self.addCleanup(item.stop)
         self.now = START + timedelta(seconds=4)
@@ -189,14 +207,24 @@ class TestOpenSnapshotFlow(unittest.TestCase):
         if self.before_sleep:
             self.before_sleep()
 
+    def scoped_sleep(self, seconds):
+        if threading.get_ident() == self.owner_thread:
+            return self.sleep(seconds)
+        return self.real_sleep(seconds)
+
+    def scoped_time(self):
+        if threading.get_ident() == self.owner_thread:
+            return self.now.timestamp()
+        return self.real_time()
+
     def run_flow(self):
         owner = self
         class Clock(datetime):
             @classmethod
             def now(cls):
-                return owner.now
+                return owner.now if threading.get_ident() == owner.owner_thread else datetime.now()
         with patch.object(premarket_sync, "datetime", Clock), \
-             patch.object(premarket_sync.time, "sleep", side_effect=self.sleep):
+             patch.object(premarket_sync.time, "sleep", side_effect=self.scoped_sleep):
             return premarket_sync._take_open_snapshot_with_retry(self.pm)
 
     def stable_frames(self):
@@ -355,7 +383,8 @@ class TestOpenSnapshotFlow(unittest.TestCase):
         first = valuation_args(snapshot())[0]
         good = valuation_args(snapshot(62, 512213.68, 151026))[0]
         manager = SimpleNamespace(get_account_info=Mock(side_effect=[first, good]))
-        with patch.object(sdb.time, "sleep"):
+        with patch.object(sdb.time, "sleep", side_effect=lambda seconds:
+                          None if threading.get_ident() == self.owner_thread else self.real_sleep(seconds)):
             self.assertTrue(sdb.write_equity_snapshot(manager, sdb.SNAPSHOT_OPEN,
                             snapshot_date="2026-12-14", db_path=self.db))
         self.assertEqual(manager.get_account_info.call_count, 2)
@@ -365,9 +394,8 @@ class TestOpenSnapshotFlow(unittest.TestCase):
     def use_real_ipc_files(self, include_quotes=True, quote_time=None):
         from qmt_ipc_trader import QmtIpcTrader
         ipc_root = os.path.join(self.temporary.name, "ipc")
-        with patch.object(config, "QMT_IPC_ROOT", ipc_root):
-            trader = QmtIpcTrader(account=ACCOUNT)
-            trader._ensure_dirs()
+        trader = QmtIpcTrader(account=ACCOUNT, ipc_root=ipc_root)
+        trader._ensure_dirs()
         path = Path(trader._dir("status", "account.json"))
         quote_path = Path(trader._dir("status", "quotes.json"))
         def publish():
@@ -384,7 +412,7 @@ class TestOpenSnapshotFlow(unittest.TestCase):
     def test_real_ipc_file_reader_uses_fixed_source_snapshots(self):
         self.stable_frames()
         self.use_real_ipc_files()
-        with patch("qmt_ipc_data.time.time", side_effect=lambda: self.now.timestamp()):
+        with patch("qmt_ipc_data.time.time", side_effect=self.scoped_time):
             self.assertEqual(self.run_flow(), (3, True, True))
         self.assertEqual(self.query("SELECT total_asset FROM account_equity_daily")[0]
                          ["total_asset"], 512213.68)
@@ -392,7 +420,7 @@ class TestOpenSnapshotFlow(unittest.TestCase):
     def test_missing_ipc_quote_file_preserves_pending_original_observation(self):
         self.stable_frames()
         self.use_real_ipc_files(include_quotes=False)
-        with patch("qmt_ipc_data.time.time", side_effect=lambda: self.now.timestamp()):
+        with patch("qmt_ipc_data.time.time", side_effect=self.scoped_time):
             self.assertEqual(self.run_flow(), (3, True, False))
         row = self.query("SELECT * FROM account_equity_daily")[0]
         self.assertEqual((row["total_asset"], row["validation_status"]),
@@ -401,7 +429,7 @@ class TestOpenSnapshotFlow(unittest.TestCase):
     def test_stale_quote_export_cannot_accept_a_baseline(self):
         self.stable_frames()
         self.use_real_ipc_files(quote_time=START - timedelta(seconds=30))
-        with patch("qmt_ipc_data.time.time", side_effect=lambda: self.now.timestamp()):
+        with patch("qmt_ipc_data.time.time", side_effect=self.scoped_time):
             self.assertEqual(self.run_flow(), (3, True, False))
         self.assertEqual(self.query("SELECT validation_status FROM account_equity_daily")[0]
                          ["validation_status"], "pending_review")
