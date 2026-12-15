@@ -283,6 +283,7 @@ class MarketPullbackScanner:
             raise RuntimeError("未取得有效个股行情，停止尾盘扫描")
         candidates: List[StockCandidate] = []
         analysis = {"total": len(stock_dfs), "invalid_or_stale": 0, "formula_miss": 0, "limit_up": 0, "candidates": 0}
+        provider_stats["invalid_samples"] = []
         progress("analysis", 0, len(stock_dfs))
         for index, (code, df_st) in enumerate(stock_dfs.items(), 1):
             if index % config.AUTOBUY_ANALYSIS_PROGRESS_STOCKS == 0:
@@ -296,6 +297,9 @@ class MarketPullbackScanner:
             )
             if not ev.get("valid") or ev.get("trade_date") != trade_date:
                 analysis["invalid_or_stale"] += 1
+                if len(provider_stats["invalid_samples"]) < config.AUTOBUY_DIAGNOSTIC_SAMPLE_LIMIT:
+                    provider_stats["invalid_samples"].append({"code": code, "reason": ev.get("reason"),
+                        "trade_date": ev.get("trade_date")})
                 continue
             ok, tag = match_formula_mode(ev, self.cfg.scan.stock_formula_mode)
             if not ok:
@@ -362,11 +366,13 @@ class MarketPullbackScanner:
         if gate.details.get("data_issues"):
             logger.warning("大盘指数存在缺失或过期数据: %s，仅使用当日有效指数", gate.details["data_issues"])
         if analysis["invalid_or_stale"]:
-            logger.warning("个股分析跳过无效或非当日行情 %s/%s", analysis["invalid_or_stale"], len(stock_dfs))
+            logger.warning("个股分析跳过无效或非当日行情 %s/%s；示例=%s",
+                           analysis["invalid_or_stale"], len(stock_dfs), provider_stats["invalid_samples"])
         progress("analysis", len(stock_dfs), len(stock_dfs))
         if time.monotonic() >= self.provider.deadline:
             raise TimeoutError("尾盘分析超时，本轮结果不参与买入")
         elapsed = round(time.time() - t0, 2)
+        provider_stats["elapsed_seconds"] = elapsed
         finished_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         logger.info(
             "Scan %s completed in %.2fs: gate=%s, triggered_sectors=%d, bullish_sectors=%d, stock_candidates=%d",

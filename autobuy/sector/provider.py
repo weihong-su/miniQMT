@@ -569,11 +569,14 @@ class MootdxProvider:
         active_quotes = sum(1 for q in quotes_map.values() if q["price"] > 0.1 and q["volume"] >= 100.0)
         live_active = is_live_intraday and (active_quotes >= max(50, int(len(all_codes) * 0.15)))
         stats["live_quotes_active"] = live_active
-        stats["live_quotes_received"] = len(quotes_map)
-        stats["live_quotes_missing"] = max(0, len(all_codes) - len(quotes_map)) if is_live_intraday else 0
+        missing_quotes = [code for code in all_codes if code not in quotes_map] if is_live_intraday else []
+        stats["live_quotes_received"] = len(all_codes) - len(missing_quotes) if is_live_intraday else 0
+        stats["live_quotes_missing"] = len(missing_quotes)
+        stats["live_quote_missing_samples"] = missing_quotes[:config.AUTOBUY_DIAGNOSTIC_SAMPLE_LIMIT]
         if is_live_intraday and stats["live_quotes_missing"]:
-            logger.warning("实时行情缺失 %s/%s；%s", stats["live_quotes_missing"], len(all_codes),
-                           "缺失股票不参与实时筛选" if live_active else "改取当日日线并严格复核日期")
+            logger.warning("实时行情缺失 %s/%s；%s；示例=%s", stats["live_quotes_missing"], len(all_codes),
+                           "缺失股票不参与实时筛选" if live_active else "改取当日日线并严格复核日期",
+                           stats["live_quote_missing_samples"])
 
         target_codes: List[str] = []
         if live_active:
@@ -684,24 +687,40 @@ class MootdxProvider:
                 frame = self._history_cache[code]
                 if code not in active and (frame.empty or str(frame["date"].iloc[-1]) < cutoff):
                     del self._history_cache[code]
-            ready = sum(1 for code in all_codes if code in self._history_cache
-                        and len(self._history_cache[code]) >= self.cfg.scan.minimum_cache_bars
-                        and str(self._history_cache[code]["date"].iloc[-1]) == expected_date)
-            insufficient = sum(1 for code in all_codes if code in self._history_cache
-                               and len(self._history_cache[code]) < self.cfg.scan.minimum_cache_bars)
+            issues = {key: {"count": 0, "samples": []}
+                      for key in ("no_history", "stale_date", "insufficient_history")}
+            ready = 0
+            for code in all_codes:
+                frame = self._history_cache.get(code)
+                size = len(frame) if frame is not None else 0
+                asof = str(frame["date"].iloc[-1]) if size else None
+                reason = ("no_history" if not size else
+                          "insufficient_history" if size < self.cfg.scan.minimum_cache_bars else
+                          "stale_date" if asof != expected_date else None)
+                if reason is None:
+                    ready += 1
+                    continue
+                issues[reason]["count"] += 1
+                if len(issues[reason]["samples"]) < config.AUTOBUY_DIAGNOSTIC_SAMPLE_LIMIT:
+                    issues[reason]["samples"].append({"code": code, "asof": asof, "bars": size})
+            insufficient = issues["insufficient_history"]["count"]
             coverage = ready / max(1, len(all_codes) - insufficient)
             self._cache_context = {"asof": expected_date, "eligible": len(all_codes),
                 "ready_stocks": ready, "insufficient_history": insufficient,
-                "missing_stocks": max(0, len(all_codes) - ready - insufficient),
+                "missing_stocks": max(0, len(all_codes) - ready - insufficient), "issues": issues,
                 "coverage": coverage, "ready": bool(all_codes) and
                 coverage >= config.AUTOBUY_CACHE_MIN_COVERAGE_RATIO and time.monotonic() < self.deadline}
             self._cache_dirty = True
         self.save_history_cache()
         stats["valid_stocks"] = len(result_dfs)
         stats["missing_stocks"] = max(0, len(target_codes) - len(result_dfs))
-        if stats["missing_stocks"] or stats["fetch_errors"]:
-            logger.warning("个股日线未取得 %s/%s，取数异常 %s 次；保留已有完整缓存",
-                           stats["missing_stocks"], len(target_codes), stats["fetch_errors"])
+        stats["cache_issues"] = issues
+        if stats["missing_stocks"] or stats["fetch_errors"] or self._cache_context["missing_stocks"]:
+            examples = {key: [row["code"] for row in value["samples"]]
+                        for key, value in issues.items() if value["count"]}
+            logger.warning("个股日线未取得 %s/%s，取数异常 %s 次；缓存缺失或日期滞后=%s；示例=%s；缺失数据不参与筛选",
+                           stats["missing_stocks"], len(target_codes), stats["fetch_errors"],
+                           self._cache_context["missing_stocks"], examples)
         stats["timed_out"] = time.monotonic() >= self.deadline
         return result_dfs, stats
 

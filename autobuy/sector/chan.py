@@ -355,8 +355,13 @@ class ChanScanner:
                     bullish.add(code)
         frames, stats = self.provider.fetch_stocks_daily_fast(
             names, gate.latest_trade_date, now, is_live_intraday)
+        if not frames:
+            raise RuntimeError("缠论未取得有效个股行情，停止本轮")
         candidates = []
-        counts = {"invalid_or_stale": 0, "formula_miss": 0, "limit_up": 0, "calculation_error": 0}
+        counts = {"total": len(frames), "invalid_or_stale": 0, "formula_miss": 0,
+                  "limit_up": 0, "calculation_error": 0, "candidates": 0}
+        miss_reasons = {}
+        self.provider.progress("chan", 0, len(frames))
         logger.info("缠论开始选股: 行业=%s 股票=%s 历史根数=%s",
                     len(allowed), len(names), self.cfg.scan.kline_count)
         for index, (code, bars) in enumerate(frames.items(), 1):
@@ -383,6 +388,8 @@ class ChanScanner:
                 continue
             if not value["hit"]:
                 counts["formula_miss"] += 1
+                reason = value.get("reason", "unspecified")
+                miss_reasons[reason] = miss_reasons.get(reason, 0) + 1
                 continue
             if self.cfg.scan.skip_limit_up and is_limit_up_unbuyable(
                     code, value["close"], float(bars["close"].iloc[-2]),
@@ -403,11 +410,15 @@ class ChanScanner:
             raise RuntimeError("缠论全部个股计算失败，保留错误并等待核对")
         if time.monotonic() >= self.provider.deadline:
             raise TimeoutError("缠论分析超时，本轮结果不参与买入")
-        stats.update(strategy="chan_f6b", strategy_label="缠论", analysis=counts)
+        self.provider.progress("chan", len(frames), len(frames))
+        counts["candidates"] = len(candidates)
+        elapsed = round(time.monotonic() - started, 2)
+        stats.update(strategy="chan_f6b", strategy_label="缠论", analysis=counts,
+                     miss_reasons=miss_reasons, elapsed_seconds=elapsed)
         logger.info("缠论选股结束: 扫描=%s 候选=%s 无效或过期=%s 计算失败=%s",
                     len(frames), len(candidates), counts["invalid_or_stale"], counts["calculation_error"])
         return ScanReport(run_id or now.strftime("chan_%Y%m%d_%H%M%S"), now.isoformat(),
-            datetime.now().isoformat(), round(time.monotonic()-started,2), gate.latest_trade_date,
+            datetime.now().isoformat(), elapsed, gate.latest_trade_date,
             gate, len(sector_frames), [], [], len(frames), candidates, stats)
 
 
@@ -444,6 +455,7 @@ class CombinedScanner:
         for result in (first, second):
             for key, value in result.provider_stats.get("analysis", {}).items():
                 counts[key] = counts.get(key, 0) + value
+        counts["total"] = first.stocks_scanned + second.stocks_scanned
         first.stock_candidates = list(merged.values())
         first.stocks_scanned += second.stocks_scanned
         first.elapsed_seconds = round(time.monotonic() - started, 2)

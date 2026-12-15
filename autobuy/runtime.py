@@ -545,6 +545,16 @@ class AutoBuyRuntime:
                 logger.info("筛选统计: 无效或过期=%s；公式未命中=%s；涨停过滤=%s；选择过滤=%s",
                             analysis.get("invalid_or_stale", 0), analysis.get("formula_miss", 0),
                             analysis.get("limit_up", 0), result.get("selection_skips", {}))
+            stats = result.get("provider_stats") or {}
+            if stats.get("strategy") == "both":
+                for key, name in (("ma20_pullback", "尾盘板块共振"), ("chan_f6b", "缠论")):
+                    part = stats.get(key) or {}
+                    counts = part.get("analysis") or {}
+                    logger.info("策略分项: %s；扫描=%s；未命中=%s；无效或过期=%s；计算失败=%s；耗时=%ss；未命中原因=%s",
+                                name, counts.get("total", part.get("valid_stocks", 0)),
+                                counts.get("formula_miss", 0), counts.get("invalid_or_stale", 0),
+                                counts.get("calculation_error", 0), part.get("elapsed_seconds", 0),
+                                part.get("miss_reasons", {}))
         elif kind == "prewarm":
             cache = self.state.get("cache", {})
             stats = result.get("prewarm") or {}
