@@ -179,12 +179,14 @@ class AutoBuyRuntime:
         labels = {"universe": "股票列表", "stocks": "个股补采", "sectors": "板块日线",
                   "benchmarks": "指数行情", "quotes": "实时行情", "analysis": "公式分析",
                   "mappings": "行业映射", "candidate_scan": "候选池检查", "chan": "缠论计算"}
-        stamp = (progress.get("phase"), progress.get("completed"), progress.get("total"))
+        stamp = (progress.get("phase"), progress.get("completed"), progress.get("total"),
+                 progress.get("strategy"))
         now = time.monotonic()
         with self._lock:
             if stamp == self._last_progress_stamp:
                 return False
-            phase_changed = self._last_progress_stamp is None or stamp[0] != self._last_progress_stamp[0]
+            phase_changed = (self._last_progress_stamp is None or
+                             (stamp[0], stamp[3]) != (self._last_progress_stamp[0], self._last_progress_stamp[3]))
             self._last_progress_stamp = stamp
             self._last_progress_at = now
             if self._progress_stalled:
@@ -195,7 +197,8 @@ class AutoBuyRuntime:
                     and now - self._last_progress_log < config.AUTOBUY_PROGRESS_LOG_SECONDS):
                 return False
             self._last_progress_log = now
-        logger.info("行情进度: %s %s/%s", labels.get(stamp[0], stamp[0] or "行情"), stamp[1], stamp[2])
+        logger.info("行情进度: %s%s %s/%s", (stamp[3] + "；") if stamp[3] else "",
+                    labels.get(stamp[0], stamp[0] or "行情"), stamp[1], stamp[2])
         return True
 
     def log_heartbeat(self):
@@ -268,7 +271,8 @@ class AutoBuyRuntime:
                         with self._lock:
                             self.state["progress"] = progress
                             self.state["last_progress_at"] = progress.get("updated_at")
-                        stamp = (progress.get("phase"), progress.get("completed"), progress.get("total"))
+                        stamp = (progress.get("phase"), progress.get("completed"), progress.get("total"),
+                                 progress.get("strategy"))
                         if stamp != last_progress:
                             self.log_progress(progress)
                             last_progress = stamp
@@ -349,7 +353,8 @@ class AutoBuyRuntime:
             payload = {"kind": kind, "now": now.isoformat(),
                        "result": str(directory / "result.pkl"),
                        "issues": str(directory / "issues.json"),
-                       "progress": str(directory / "progress.json")}
+                       "progress": str(directory / "progress.json"),
+                       "timeout_seconds": timeout}
             if kind == "candidate_scan":
                 payload["config"] = {key: value for key, value in vars(self.cfg).items() if key != "api_token"}
                 state = getattr(self, "latest_state", {})
@@ -392,7 +397,10 @@ class AutoBuyRuntime:
                     if self.stop_event.wait(config.AUTOBUY_WORKER_POLL_SECONDS):
                         raise JobCancelled("已取消行情任务")
                     if time.monotonic() >= deadline:
-                        raise TimeoutError("行情任务超过硬超时，已停止子进程")
+                        progress = read_json(directory / "progress.json")
+                        raise TimeoutError("行情任务超过硬超时，已停止子进程；策略=%s，阶段=%s，进度=%s/%s，预算=%.1fs" % (
+                            progress.get("strategy", self.strategy_label), progress.get("phase", "启动"),
+                            progress.get("completed", 0), progress.get("total", 0), timeout))
                 if process.returncode != 0:
                     raise RuntimeError(self.worker_failure_detail(directory, process.returncode))
             with (directory / "result.pkl").open("rb") as stream:
@@ -470,7 +478,10 @@ class AutoBuyRuntime:
             cache.update(parts=parts, ready=all(part["ready"] for part in selected),
                 reason="；".join(name + ": " + part["reason"] for name, part in parts.items()),
                 ready_stocks=sum(part.get("ready_stocks",0) for part in selected),
-                eligible=sum(part.get("eligible",0) for part in selected))
+                eligible=sum(part.get("eligible",0) for part in selected),
+                insufficient_history=sum(part.get("insufficient_history",0) for part in selected),
+                missing_stocks=sum(part.get("missing_stocks",0) for part in selected))
+            cache['coverage'] = cache['ready_stocks'] / max(1, cache['eligible'] - cache['insufficient_history'])
         with self._lock:
             self.state["cache"] = cache
         return cache["ready"]
@@ -493,6 +504,8 @@ class AutoBuyRuntime:
             next_retry = (now + timedelta(seconds=delay)).isoformat()
             state = "retry_wait"
         self.store.finish_job(key, state, now.isoformat(), result, next_retry)
+        if row and row['kind'] == 'buy':
+            self.publish(last_buy_result=result, last_buy_at=now.isoformat())
         self.log_task_result(row["kind"] if row else "buy", result, next_retry)
         self.publish(status=result.get("status", state), last_result=result,
                      last_task_kind=row["kind"] if row else None, last_task_at=now.isoformat(),
@@ -535,6 +548,13 @@ class AutoBuyRuntime:
         elif kind == "prewarm":
             cache = self.state.get("cache", {})
             stats = result.get("prewarm") or {}
+            if result.get("already_ready"):
+                logger.info("%s缓存检查通过: 日期=%s；复用已有完整缓存，未执行预热",
+                            self.strategy_label, cache.get("asof", "未提供"))
+                return
+            if "parts" in stats:
+                stats = {key: sum(part.get(key, 0) for part in stats["parts"].values())
+                         for key in ("cache_hits", "network_fetches")}
             logger.info("%s预热完成: 日期=%s；就绪=%s/%s；历史不足=%s；缺失=%s；缓存复用=%s，补采=%s",
                         self.strategy_label, cache.get("asof", "未提供"), cache.get("ready_stocks", 0), cache.get("eligible", 0),
                         cache.get("insufficient_history", 0), cache.get("missing_stocks", 0),

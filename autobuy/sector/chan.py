@@ -1,4 +1,5 @@
 """缠论 F6b：保留原包的双快照确认、强底分型过滤及评分公式。"""
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime
 import logging
@@ -400,6 +401,8 @@ class ChanScanner:
                                                                precomputed_score=value["total_score"])))
         if counts["calculation_error"] and counts["calculation_error"] == len(frames):
             raise RuntimeError("缠论全部个股计算失败，保留错误并等待核对")
+        if time.monotonic() >= self.provider.deadline:
+            raise TimeoutError("缠论分析超时，本轮结果不参与买入")
         stats.update(strategy="chan_f6b", strategy_label="缠论", analysis=counts)
         logger.info("缠论选股结束: 扫描=%s 候选=%s 无效或过期=%s 计算失败=%s",
                     len(frames), len(candidates), counts["invalid_or_stale"], counts["calculation_error"])
@@ -418,8 +421,11 @@ class CombinedScanner:
             scanner.close()
 
     def run_scan(self, now_dt=None, is_live_intraday=True, run_id=None):
-        first, second = [scanner.run_scan(now_dt=now_dt, is_live_intraday=is_live_intraday, run_id=run_id)
-                         for scanner in self.scanners]
+        started = time.monotonic()
+        with ThreadPoolExecutor(max_workers=len(self.scanners)) as pool:
+            futures = [pool.submit(scanner.run_scan, now_dt=now_dt,
+                       is_live_intraday=is_live_intraday, run_id=run_id) for scanner in self.scanners]
+            first, second = [future.result() for future in futures]
         if first.trade_date != second.trade_date:
             raise RuntimeError("联合选股两种策略数据日期不一致")
         from .selector import score_stock_candidate
@@ -440,7 +446,11 @@ class CombinedScanner:
                 counts[key] = counts.get(key, 0) + value
         first.stock_candidates = list(merged.values())
         first.stocks_scanned += second.stocks_scanned
-        first.elapsed_seconds += second.elapsed_seconds
+        first.elapsed_seconds = round(time.monotonic() - started, 2)
+        first.finished_at = datetime.now().isoformat()
+        gates = {'ma20_pullback': first.market_gate.passed, 'chan_f6b': second.market_gate.passed}
+        first.market_gate.passed = all(gates.values())
+        first.market_gate.details['strategy_gates'] = gates
         first.provider_stats = {"strategy":"both", "strategy_label":strategy_label(self.cfg),
             "ma20_pullback":first.provider_stats, "chan_f6b":second.provider_stats, "analysis":counts}
         return first

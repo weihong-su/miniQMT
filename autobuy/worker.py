@@ -6,6 +6,8 @@ from pathlib import Path
 import pickle
 import sys
 import traceback
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 
@@ -115,24 +117,34 @@ def main():
             from .sector.provider import MootdxProvider
             from .sector.chan import create_scanner, scanner_configs, ChanProvider, strategy_label
             cfg = AppConfig(request["settings"])
+            if request.get("timeout_seconds") is not None:
+                cfg.scan.timeout_seconds = min(cfg.scan.timeout_seconds, request["timeout_seconds"])
             provider = None
-            def progress(phase, completed, total):
-                atomic_json(request["progress"], {
-                    "phase": phase, "completed": completed, "total": total,
-                    "updated_at": datetime.now().isoformat()})
+            progress_lock = threading.Lock()
+            def progress_for(selected):
+                def progress(phase, completed, total):
+                    with progress_lock:
+                        atomic_json(request["progress"], {
+                            "phase": phase, "completed": completed, "total": total,
+                            "strategy": strategy_label(selected),
+                            "updated_at": datetime.now().isoformat()})
+                return progress
             if kind == "prewarm":
-                parts = {}
-                for selected in scanner_configs(cfg):
-                    provider = ChanProvider(selected) if selected.scan.strategy_mode == "chan_f6b" else MootdxProvider(selected)
-                    provider.progress = progress
-                    parts[strategy_label(selected)] = provider.prewarm_history_cache(now_dt=now)
-                    provider.close()
-                    provider = None
+                def warm(selected):
+                    item = ChanProvider(selected) if selected.scan.strategy_mode == "chan_f6b" else MootdxProvider(selected)
+                    try:
+                        item.progress = progress_for(selected)
+                        return strategy_label(selected), item.prewarm_history_cache(now_dt=now)
+                    finally:
+                        item.close()
+                selected = scanner_configs(cfg)
+                with ThreadPoolExecutor(max_workers=len(selected)) as pool:
+                    parts = dict(pool.map(warm, selected))
                 result = next(iter(parts.values())) if len(parts) == 1 else {"parts": parts}
             else:
                 provider = create_scanner(cfg)
                 for scanner in getattr(provider, "scanners", [provider]):
-                    scanner.provider.progress = progress
+                    scanner.provider.progress = progress_for(scanner.cfg)
                 result = provider.run_scan(now_dt=now, is_live_intraday=True)
                 provider.close()
                 provider = None

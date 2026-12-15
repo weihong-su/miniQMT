@@ -368,14 +368,24 @@ class MootdxProvider:
         else:
             raise RuntimeError("行业映射超过允许大小")
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "wb") as stream:
-            stream.write(payload)
-        mapping = load_tdxhy_industry_map(tmp)
-        if not mapping:
-            raise RuntimeError("下载的行业映射为空")
-        os.replace(tmp, path)
-        return mapping
+        tmp = path + ".%s.%s.tmp" % (os.getpid(), threading.get_ident())
+        try:
+            with open(tmp, "wb") as stream:
+                stream.write(payload)
+            mapping = load_tdxhy_industry_map(tmp)
+            if not mapping:
+                raise RuntimeError("下载的行业映射为空")
+            for delay in (*config.AUTOBUY_ATOMIC_RETRY_SECONDS, None):
+                try:
+                    os.replace(tmp, path)
+                    return mapping
+                except OSError as exc:
+                    if delay is None or getattr(exc, 'winerror', None) not in (5, 32, 33):
+                        raise
+                    time.sleep(delay)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
 
     def load_sector_stock_mappings(
         self, sectors: List[Dict[str, Any]]
