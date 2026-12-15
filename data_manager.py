@@ -81,6 +81,9 @@ class MarketDataHealthTracker:
         }
         with self._lock:
             self._events[key].append(event)
+            entry = self._stale_quotes.get(key[2])
+            if entry and ok and data_quality_ok and purpose == "realtime" and source == "QMT_IPC":
+                entry.update(active=False, recovered_ts=event["ts"] if entry["active"] else entry["recovered_ts"])
 
     def record_stale_quote(self, stock_code, age_seconds=None, reason="quote_expired"):
         """累计单股报价来源停顿/过期拦截统计，独立于通道故障评分。"""
@@ -105,8 +108,17 @@ class MarketDataHealthTracker:
                     "last_age_seconds": None,
                     "last_reason": str(reason or "quote_expired"),
                     "last_ts": now,
+                    "stats_date": None, "today_reject_count": 0, "today_max_age_seconds": None,
+                    "active": True, "recovered_ts": None,
                 }
                 self._stale_quotes[code] = entry
+            day = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+            if entry["stats_date"] != day:
+                entry.update(stats_date=day, today_reject_count=0, today_max_age_seconds=None)
+            entry["today_reject_count"] += 1
+            entry.update(active=True, recovered_ts=None)
+            if age is not None:
+                entry["today_max_age_seconds"] = max(age, entry["today_max_age_seconds"] or 0)
             entry["reject_count"] += 1
             entry["last_reason"] = str(reason or "quote_expired")
             entry["last_ts"] = now
@@ -117,11 +129,18 @@ class MarketDataHealthTracker:
                     entry["max_age_seconds"] = age
 
     def get_stale_quote_stats(self):
+        today = datetime.fromtimestamp(time.time()).strftime("%Y-%m-%d")
         with self._lock:
             result = {}
             for code, entry in sorted(self._stale_quotes.items()):
                 result[code] = {
                     "reject_count": entry["reject_count"],
+                    "stats_date": today,
+                    "today_reject_count": entry["today_reject_count"] if entry["stats_date"] == today else 0,
+                    "today_max_age_seconds": entry["today_max_age_seconds"] if entry["stats_date"] == today else None,
+                    "active": entry["active"],
+                    "recovered_at": (datetime.fromtimestamp(entry["recovered_ts"]).strftime("%Y-%m-%d %H:%M:%S")
+                                     if entry["recovered_ts"] is not None else None),
                     "max_age_seconds": entry["max_age_seconds"],
                     "last_age_seconds": entry["last_age_seconds"],
                     "last_reason": entry["last_reason"],
@@ -213,9 +232,11 @@ class MarketDataHealthTracker:
         stale_parts = []
         for code, info in self.get_stale_quote_stats().items():
             if now - info["_last_ts"] <= window_seconds * 6 and info["reject_count"] > 0:
-                max_age = info["max_age_seconds"]
-                age_txt = f"/最大{max_age:.1f}s" if max_age is not None else ""
-                stale_parts.append(f"{code}({info['reject_count']}次{age_txt})")
+                max_age = info["today_max_age_seconds"]
+                age_txt = f"/今日最大{max_age:.1f}s" if max_age is not None else ""
+                state = "最近拒用" if info["active"] else "已恢复"
+                stale_parts.append(f"{code}({info['reject_count']}次累计/今日{info['today_reject_count']}次"
+                                   f"{age_txt}/{state})")
         if not stale_parts:
             return ""
         return "单股停顿: " + ", ".join(stale_parts[:5])

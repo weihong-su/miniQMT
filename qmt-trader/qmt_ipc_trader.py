@@ -883,12 +883,12 @@ class QmtIpcTrader:
         return list(orders.values())
 
     def query_stock_orders(self):
-        """查询当日委托，兼容 easy_qmt_trader.query_stock_orders()。返回 DataFrame。"""
+        """查询保留范围内及在途委托（可能跨日），返回兼容 DataFrame。"""
         orders = self._read_all_orders()
         return self._orders_to_df(orders)
 
     def today_entrusts(self):
-        """今日委托（同 query_stock_orders）。"""
+        """兼容旧名称；返回范围同 query_stock_orders，调用方按真实日期核对。"""
         return self.query_stock_orders()
 
     def query_stock_trades(self):
@@ -1073,6 +1073,7 @@ class QmtIpcTrader:
             '报价类型': getattr(o, 'price_type', 50),
             '委托价格': o.price,
             '成交数量': o.traded_volume,
+            '成交明细': getattr(o, 'native_deals', None),
             '成交均价': o.traded_price,
             '委托状态': o.order_status,
             '委托状态描述': getattr(o, 'status_msg', ''),

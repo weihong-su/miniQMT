@@ -256,5 +256,47 @@ class TestMarketHealthTradingGate(unittest.TestCase):
             self.assertTrue(self.dm.is_quote_tradable("000920", mootdx_high_score))
 
 
+class TestStaleQuoteDailyState(unittest.TestCase):
+    """历史累计、今日增量与最近恢复状态分别记录。"""
+
+    def test_daily_rejects_reset_without_losing_lifetime_count(self):
+        from datetime import datetime
+        tracker = data_manager_module.MarketDataHealthTracker()
+        first = datetime(2026, 12, 14, 14).timestamp()
+        second = datetime(2026, 12, 15, 10).timestamp()
+        with patch("data_manager.time.time", return_value=first):
+            tracker.record_stale_quote("000823.SZ", 300)
+        with patch("data_manager.time.time", return_value=second):
+            before = tracker.get_stale_quote_stats()["000823.SZ"]
+            self.assertEqual(before["today_reject_count"], 0)
+            tracker.record_stale_quote("000823.SZ", 20)
+            row = tracker.get_stale_quote_stats()["000823.SZ"]
+            self.assertEqual((row["reject_count"], row["today_reject_count"]), (2, 1))
+            self.assertEqual((row["max_age_seconds"], row["today_max_age_seconds"]), (300, 20))
+
+    def test_valid_quote_marks_recovery_without_erasing_history(self):
+        tracker = data_manager_module.MarketDataHealthTracker()
+        with patch("data_manager.time.time", return_value=1000):
+            tracker.record_stale_quote("000823.SZ", 25)
+        with patch("data_manager.time.time", return_value=1002):
+            tracker.record("QMT_IPC", "realtime", "000823.SZ", True)
+            row = tracker.get_stale_quote_stats()["000823.SZ"]
+            self.assertFalse(row["active"])
+            self.assertIsNotNone(row["recovered_at"])
+            self.assertEqual(row["reject_count"], 1)
+            self.assertIn("已恢复", tracker.format_stale_quote_summary())
+        with patch("data_manager.time.time", return_value=1003):
+            tracker.record_stale_quote("000823.SZ", 30)
+            self.assertTrue(tracker.get_stale_quote_stats()["000823.SZ"]["active"])
+
+    def test_history_or_reference_success_cannot_claim_realtime_recovery(self):
+        tracker = data_manager_module.MarketDataHealthTracker()
+        tracker.record_stale_quote("000823.SZ", 25)
+        tracker.record("Tushare", "history", "000823.SZ", True)
+        tracker.record("Mootdx", "realtime", "000823.SZ", True)
+        tracker.record("QMT_IPC", "realtime", "000823.SZ", True, data_quality_ok=False)
+        self.assertTrue(tracker.get_stale_quote_stats()["000823.SZ"]["active"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

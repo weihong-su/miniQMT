@@ -2,6 +2,7 @@
 交易执行模块，负责执行交易指令
 """
 import time
+import logging
 from datetime import datetime
 import threading
 import pandas as pd
@@ -14,7 +15,7 @@ from xtquant import xtconstant as xtc
 import config
 import Methods
 import settlement_db
-from logger import get_logger
+from logger import get_logger, log_throttled, reset_log_throttle
 from order_utils import is_restricted_stop_loss
 from data_manager import get_data_manager
 from position_manager import get_position_manager
@@ -1668,8 +1669,22 @@ class TradingExecutor:
 
     _buy_risk_lock = threading.RLock()
 
+    def _reject_auto_buy(self, code, reason):
+        key = "buy_risk:" + settlement_db.get_account_id() + ":" + code
+        with self._buy_risk_lock:
+            if not hasattr(self, '_buy_risk_rejections'):
+                self._buy_risk_rejections = {}
+            if self._buy_risk_rejections.get(code) != reason:
+                reset_log_throttle(key)
+            self._buy_risk_rejections[code] = reason
+            log_throttled(logger, logging.WARNING, key, f"[买入敞口拒绝] {code} {reason}")
+        return None
+
     def _reserve_auto_buy(self, stock_code, price, volume, strategy, price_type=xtc.FIX_PRICE):
         """按单股全持仓及在途委托预占；未知提交保留，接口失败拒绝新增买入。"""
+        code = self._normalize_trade_record_stock_code(stock_code)
+        today = datetime.now().strftime('%Y-%m-%d')
+        account = settlement_db.get_account_id()
         try:
             trader = self.position_manager.qmt_trader
             raw_orders = trader.query_stock_orders()
@@ -1678,7 +1693,6 @@ class TradingExecutor:
                 raise ValueError("持仓或委托查询未返回数据")
             orders = self._iter_query_records(raw_orders)
             positions = self._iter_query_records(raw_positions)
-            code = self._normalize_trade_record_stock_code(stock_code)
             relevant = [row for row in orders if
                         self._normalize_trade_record_stock_code(self._field_any(
                             row, ['stock_code', '证券代码'])) == code]
@@ -1699,7 +1713,43 @@ class TradingExecutor:
                 reserve_price = float((detail or {}).get('UpStopPrice') or 0)
             if not np.isfinite(reserve_price) or reserve_price <= 0:
                 raise ValueError("买入风险预留价无效")
-            by_id = {str(self._field_any(row, ['order_id', '订单编号'])): row for row in relevant}
+            # 旧终态成交已包含在开盘持仓中；跨日活跃或本机尚未核清的委托仍保留。
+            with self._buy_risk_lock:
+                protected = {str(row.get('risk_order_id')) for row in self.order_cache.values()
+                             if row.get('risk_reservation') and row.get('stock_code') == code}
+            by_id, order_days, today_fills = {}, {}, {}
+            for order in relevant:
+                owner = self._field_any(order, ['account_id', '资金账号'])
+                if owner not in (None, '') and str(owner) != account:
+                    raise ValueError("委托账号不匹配，暂停新增买入")
+                oid = str(self._field_any(order, ['order_id', '订单编号']))
+                _, stamp = settlement_db.parse_deal_time(self._field_any(order, ['order_time', '报单时间']))
+                day = stamp[:10] if stamp else None
+                if day and day > today:
+                    raise ValueError(f"委托日期晚于当前交易日：委托号={oid}，日期={day}")
+                status = self._to_int(self._field_any(order, ['order_status', '委托状态']))
+                amount = self._to_int(self._field_any(order, ['traded_volume', '成交数量']))
+                native = self._field_any(order, ['native_deals', '成交明细'])
+                dated_fills = []
+                if isinstance(native, list) and native:
+                    for deal in native:
+                        _, trade_stamp = settlement_db.parse_deal_time(deal.get('time'))
+                        quantity = self._to_int(deal.get('volume'))
+                        if not trade_stamp or trade_stamp[:10] > today or quantity <= 0:
+                            raise ValueError(f"分笔成交日期或数量不可用：委托号={oid}")
+                        dated_fills.append((trade_stamp[:10], quantity))
+                    if sum(quantity for _, quantity in dated_fills) != amount:
+                        raise ValueError(f"分笔与累计成交数量不一致：委托号={oid}")
+                if day and day < today and oid not in protected:
+                    if amount > 0 and not dated_fills:
+                        raise ValueError(f"跨日成交缺少分日核对证据：委托号={oid}，委托日期={day}")
+                    if status in (53, 54, 56, 57) and not any(d == today for d, _ in dated_fills):
+                        continue
+                if oid in by_id and day != order_days[oid]:
+                    raise ValueError(f"跨日委托同号未核清：委托号={oid}")
+                by_id[oid], order_days[oid] = order, day
+                today_fills[oid] = (sum(quantity for d, quantity in dated_fills if d == today)
+                                    if dated_fills else amount if day == today else 0)
             def filled(row):
                 return self._to_int(self._field_any(row, ['traded_volume', '成交数量']))
             def is_buy(row):
@@ -1709,23 +1759,43 @@ class TradingExecutor:
             floor = held
             open_basis = False
             conn = getattr(self, 'conn', None)
+            row, equity = None, None
             if conn is not None:
                 try:
                     row = conn.execute(
-                        "SELECT volume FROM position_snapshot WHERE account=? AND code=? "
-                        "AND snapshot_date=? AND snapshot_type='open' AND source='memory_db'",
-                        (settlement_db.get_account_id(), code, datetime.now().strftime('%Y-%m-%d'))).fetchone()
-                    if row:
-                        open_basis = True
-                        today_total = 0
-                        for order in relevant:
-                            _, stamp = settlement_db.parse_deal_time(self._field_any(
-                                order, ['order_time', '报单时间']))
-                            if stamp and stamp.startswith(datetime.now().strftime('%Y-%m-%d')):
-                                today_total += filled(order) * (1 if is_buy(order) else -1)
-                        floor = max(floor, int(row[0]) + today_total)
+                        "SELECT volume,source FROM position_snapshot WHERE account=? AND code=? "
+                        "AND snapshot_date=? AND snapshot_type='open'", (account, code, today)).fetchone()
                 except sqlite3.OperationalError:
                     pass  # 旧库仍由进程内数量基准保护
+                if row and row[1] not in ('memory_db', 'qmt_ipc'):
+                    raise ValueError(f"开盘基准来源不可信：来源={row[1]}，日期={today}")
+                if row is None or row[1] == 'qmt_ipc':
+                    try:
+                        equity = conn.execute(
+                            "SELECT validation_status,market_value FROM account_equity_daily "
+                            "WHERE account=? AND date=? AND snapshot_type='open'", (account, today)).fetchone()
+                    except sqlite3.OperationalError:
+                        if row is not None:
+                            raise
+                    if (row is not None or equity is not None) and (not equity or equity[0] != 'valid'):
+                        raise ValueError(f"开盘财务未通过复核：来源=qmt_ipc，日期={today}")
+                if row is None and equity and equity[0] == 'valid':
+                    summary = conn.execute(
+                        "SELECT COUNT(*),COUNT(CASE WHEN source='qmt_ipc' THEN 1 END),SUM(market_value) "
+                        "FROM position_snapshot WHERE account=? AND snapshot_date=? AND snapshot_type='open'",
+                        (account, today)).fetchone()
+                    if ((summary[0] == 0 and equity[1] == 0) or
+                            (summary[0] == summary[1] and abs((summary[2] or 0) - equity[1])
+                             <= config.SETTLEMENT_ASSET_IDENTITY_TOLERANCE)):
+                        row = (0, 'qmt_ipc')  # 完整已验证开盘快照中没有该股，其开盘数量为零。
+                if row:
+                    quantity = float(row[0])
+                    if not np.isfinite(quantity) or quantity < 0 or not quantity.is_integer():
+                        raise ValueError(f"开盘数量无效：来源={row[1]}，日期={today}")
+                    open_basis = True
+                    today_total = sum(today_fills[oid] * (1 if is_buy(order) else -1)
+                                      for oid, order in by_id.items())
+                    floor = max(floor, int(quantity) + today_total)
             with self._buy_risk_lock:
                 reservations = [(key, row) for key, row in list(self.order_cache.items())
                                 if row.get('risk_reservation') and row.get('stock_code') == code]
@@ -1733,9 +1803,14 @@ class TradingExecutor:
                 linked = set()
                 protected = {str(row.get('risk_order_id')) for _, row in reservations}
                 for oid, order in by_id.items():
-                    if not open_basis and is_buy(order) and filled(order) > 0 and oid not in protected:
-                        if not self.order_cache.get(oid, {}).get('risk_synced'):
-                            raise ValueError("缺少成交与持仓数量的核对基准，暂停新增买入")
+                    if filled(order) > 0 and oid not in protected and not order_days[oid]:
+                        raise ValueError(f"成交委托缺少真实日期：委托号={oid}")
+                    if is_buy(order) and filled(order) > 0 and oid not in protected:
+                        cached = self.order_cache.get(oid, {})
+                        if not open_basis and not (cached.get('risk_synced') and
+                                                    cached.get('risk_trading_date') == today):
+                            raise ValueError(f"缺少成交与持仓数量的核对基准，暂停新增买入；"
+                                             f"基准日期={today}，委托号={oid}，委托日期={order_days[oid]}")
                 for key, entry in reservations:
                     oid = str(entry.get('risk_order_id') or '')
                     order = by_id.get(oid)
@@ -1743,6 +1818,8 @@ class TradingExecutor:
                     if order is None:
                         pending += entry['volume'] * entry['price']
                         continue
+                    if (order_days[oid] and entry.get('trading_date', today) != order_days[oid]):
+                        raise ValueError(f"预占与委托日期不一致：委托号={oid}")
                     linked.add(oid)
                     changes = sum(value - entry['baseline_fills'].get(oid2, 0)
                                   for oid2, value in totals.items())
@@ -1753,7 +1830,8 @@ class TradingExecutor:
                     if status not in (53, 54, 56, 57):
                         pending += remaining * entry['price']
                     elif held >= expected:
-                        self.order_cache.setdefault(oid, {})['risk_synced'] = True
+                        self.order_cache.setdefault(oid, {}).update(
+                            risk_synced=True, risk_trading_date=entry.get('trading_date', today))
                         self.order_cache.pop(key, None)
                 for oid, order in by_id.items():
                     status = self._to_int(self._field_any(order, ['order_status', '委托状态']))
@@ -1767,17 +1845,17 @@ class TradingExecutor:
                 required = volume * reserve_price
                 limit = float(config.MAX_POSITION_VALUE)
                 if not np.isfinite(exposure + required + limit) or limit <= 0 or exposure + required > limit:
-                    logger.warning(f"[买入敞口拒绝] {code} 持仓及预占={exposure:.2f}, "
-                                   f"本次={required:.2f}, 单股上限={limit:.2f}")
-                    return None
+                    return self._reject_auto_buy(code, f"持仓及预占={exposure:.2f}, "
+                                                 f"本次={required:.2f}, 单股上限={limit:.2f}")
                 key = 'RISK_' + str(time.time_ns())
                 self.order_cache[key] = dict(risk_reservation=True, stock_code=code,
                     volume=volume, price=reserve_price, strategy=strategy,
-                    base_volume=floor, baseline_fills=totals, risk_order_id=None)
+                    base_volume=floor, baseline_fills=totals, risk_order_id=None, trading_date=today)
+                getattr(self, '_buy_risk_rejections', {}).pop(code, None)
+                reset_log_throttle("buy_risk:" + account + ":" + code)
                 return key
         except Exception as exc:
-            logger.warning(f"[买入敞口拒绝] {stock_code} 风控证据不可用: {exc}")
-            return None
+            return self._reject_auto_buy(code, f"风控证据不可用: {exc}")
 
     def _update_buy_reservation(self, key, order_id=None, release=False, request_id=None):
         if not key:
