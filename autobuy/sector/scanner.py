@@ -133,12 +133,15 @@ def evaluate_market_gate(
         c_now = float(df_allA["close"].iloc[-1])
         m34_now = float(ma34.iloc[-1])
         m34_prev = float(ma34.iloc[-2])
-        allA_ok = bool((c_now >= m34_now * 0.98) and (m34_now > m34_prev))
+        within_ma34_tolerance = bool(c_now >= m34_now * config.SECTOR_AUTOBUY_ALLA_MA34_MIN_RATIO)
+        allA_ok = bool(within_ma34_tolerance and (m34_now > m34_prev))
         details["allA_ma34"] = {
             "close": round(c_now, 2),
             "ma34": round(m34_now, 2),
             "ma34_up": bool(m34_now > m34_prev),
-            "above_ma34": bool(c_now >= m34_now * 0.98),
+            "above_ma34": bool(c_now >= m34_now),
+            "within_ma34_tolerance": within_ma34_tolerance,
+            "min_price_ratio": config.SECTOR_AUTOBUY_ALLA_MA34_MIN_RATIO,
         }
 
     if not enabled:

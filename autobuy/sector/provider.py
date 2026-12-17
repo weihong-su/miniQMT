@@ -5,6 +5,7 @@ import trade_calendar
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from datetime import datetime, timedelta
 import logging
+import math
 import hashlib
 import json
 import shutil
@@ -115,6 +116,7 @@ class MootdxProvider:
         self._adapters_lock = threading.Lock()
         self._all_adapters: List[Any] = []
         self._worker_counter = 0
+        self._quote_stats = {}
 
         self._history_cache: Dict[str, pd.DataFrame] = {}
         self._history_cache_loaded = False
@@ -483,43 +485,94 @@ class MootdxProvider:
         t0 = time.time()
         batches = [codes[i : i + batch_size] for i in range(0, len(codes), batch_size)]
         quotes_map: Dict[str, Dict[str, float]] = {}
+        limit = max(0, int(config.AUTOBUY_QUOTE_REPAIR_MAX_REQUESTS))
+        stats = dict(primary_requests=0, repair_requests=0, batch_errors=0, invalid_rows=0,
+                     initial_received=0, recovered_quotes=0, error_types={}, error_samples=[],
+                     repair_budget_exhausted=False, repair_time_exhausted=False)
+        repair_deadline = float("inf")
+        stats_lock = threading.Lock()
+        self._quote_stats = {}
 
-        def _fetch_batch(batch: List[str]) -> List[Tuple[str, Dict[str, float]]]:
+        def _fetch_batch(batch, repair=False):
+            if time.monotonic() >= self.deadline:
+                raise TimeoutError("报价采集已达到截止时间")
+            with stats_lock:
+                if repair and time.monotonic() + self.cfg.scan.mootdx_timeout > repair_deadline:
+                    stats["repair_time_exhausted"] = True
+                    return {}
+                if repair and stats["repair_requests"] >= limit:
+                    stats["repair_budget_exhausted"] = True
+                    return {}
+                stats["repair_requests" if repair else "primary_requests"] += 1
             adp = self._get_adapter()
-            rows: List[Tuple[str, Dict[str, float]]] = []
+            rows = {}
+            wanted = set(batch)
             try:
                 qdf = adp.quotes(batch)
-                if qdf is None or qdf.empty:
-                    return rows
-                for _, r in qdf.iterrows():
-                    c6 = to_pure_code(str(r.get("code", "")))
-                    if len(c6) != 6:
-                        continue
-                    vol_lots = float(r.get("vol", 0.0) or 0.0)
-                    rows.append((
-                        c6,
-                        {
-                            "open": float(r.get("open", 0.0) or 0.0),
-                            "high": float(r.get("high", 0.0) or 0.0),
-                            "low": float(r.get("low", 0.0) or 0.0),
-                            "price": float(r.get("price", 0.0) or 0.0),
-                            "last_close": float(r.get("last_close", 0.0) or 0.0),
-                            "volume": vol_lots * config.SECTOR_AUTOBUY_VOLUME_MULTIPLIER,
-                            "amount": float(r.get("amount", 0.0) or 0.0),
-                            "bid1": float(r.get("bid1", 0.0) or 0.0),
-                            "ask1": float(r.get("ask1", 0.0) or 0.0),
-                        },
-                    ))
-            except Exception as e:
-                logger.debug("Batch quotes error: %s", e)
+                if qdf is not None and not qdf.empty:
+                    for _, r in qdf.iterrows():
+                        try:
+                            c6 = to_pure_code(str(r.get("code", "")))
+                            if c6 not in wanted:
+                                raise ValueError("返回了非请求证券")
+                            value = {key: float(r.get(field, 0.0) or 0.0) for key, field in (
+                                ("open", "open"), ("high", "high"), ("low", "low"), ("price", "price"),
+                                ("last_close", "last_close"), ("volume", "vol"), ("amount", "amount"),
+                                ("bid1", "bid1"), ("ask1", "ask1"))}
+                            value["volume"] *= config.SECTOR_AUTOBUY_VOLUME_MULTIPLIER
+                            if not all(math.isfinite(v) for v in value.values()):
+                                raise ValueError("报价包含非有限数值")
+                            rows[c6] = value
+                        except (ValueError, TypeError, OverflowError):
+                            with stats_lock:
+                                stats["invalid_rows"] += 1
+            except Exception as exc:
+                with stats_lock:
+                    stats["batch_errors"] += 1
+                    kind = type(exc).__name__
+                    stats["error_types"][kind] = stats["error_types"].get(kind, 0) + 1
+                    if len(stats["error_samples"]) < config.AUTOBUY_DIAGNOSTIC_SAMPLE_LIMIT:
+                        stats["error_samples"].append({"error_type": kind,
+                            "codes": batch[:config.AUTOBUY_DIAGNOSTIC_SAMPLE_LIMIT]})
+            with stats_lock:
+                stats["recovered_quotes" if repair else "initial_received"] += len(rows)
+            missing = [code for code in batch if code not in rows]
+            # 只拆分未取得的代码；叶节点不无限重试，仍受共享请求数和原截止时间约束。
+            if repair and missing and len(batch) > 1:
+                middle = max(1, len(missing) // 2)
+                rows.update(_fetch_batch(missing[:middle], True))
+                if missing[middle:]:
+                    rows.update(_fetch_batch(missing[middle:], True))
             return rows
 
         with ThreadPoolExecutor(max_workers=self.cfg.scan.max_workers) as pool:
             for index, fut in enumerate(self._bounded(pool, _fetch_batch, batches), 1):
-                for c6, q in fut.result():
-                    quotes_map[c6] = q
+                quotes_map.update(fut.result())
                 self.progress("quotes", min(index * batch_size, len(codes)), len(codes))
+            # 首次取数优先完成，避免坏包的补采阻塞后续健康批次。
+            repair_batches = []
+            for batch in batches:
+                missing = [code for code in batch if code not in quotes_map]
+                if missing:
+                    middle = max(1, len(missing) // 2)
+                    repair_batches.append(missing[:middle])
+                    if missing[middle:]:
+                        repair_batches.append(missing[middle:])
+            repair_deadline = min(time.monotonic() + config.AUTOBUY_QUOTE_REPAIR_MAX_SECONDS,
+                                  self.deadline - config.AUTOBUY_QUOTE_ANALYSIS_RESERVE_SECONDS)
+            for future in self._bounded(pool, lambda batch: _fetch_batch(batch, True), repair_batches):
+                quotes_map.update(future.result())
 
+        missing = [code for code in codes if code not in quotes_map]
+        with stats_lock:
+            stats.update(unresolved_count=len(missing),
+                         unresolved_samples=missing[:config.AUTOBUY_DIAGNOSTIC_SAMPLE_LIMIT])
+            self._quote_stats = stats
+        if stats["batch_errors"] or stats["invalid_rows"] or missing:
+            logger.warning("实时报价批次异常=%s；无效记录=%s；拆分请求=%s；恢复报价=%s；仍缺失=%s；补采时间不足=%s；异常类型=%s；示例=%s",
+                           stats["batch_errors"], stats["invalid_rows"], stats["repair_requests"],
+                           stats["recovered_quotes"], len(missing), stats["repair_time_exhausted"],
+                           stats["error_types"], stats["unresolved_samples"])
         logger.info("Fetched live batch quotes for %d/%d stocks in %.2fs", len(quotes_map), len(codes), time.time() - t0)
         return quotes_map
 
@@ -569,6 +622,7 @@ class MootdxProvider:
         active_quotes = sum(1 for q in quotes_map.values() if q["price"] > 0.1 and q["volume"] >= 100.0)
         live_active = is_live_intraday and (active_quotes >= max(50, int(len(all_codes) * 0.15)))
         stats["live_quotes_active"] = live_active
+        stats["quote_fetch"] = dict(self._quote_stats) if is_live_intraday else {}
         missing_quotes = [code for code in all_codes if code not in quotes_map] if is_live_intraday else []
         stats["live_quotes_received"] = len(all_codes) - len(missing_quotes) if is_live_intraday else 0
         stats["live_quotes_missing"] = len(missing_quotes)

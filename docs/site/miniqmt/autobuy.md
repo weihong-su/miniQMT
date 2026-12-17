@@ -293,6 +293,10 @@ python -m autobuy.app --strategy sector_pullback --selection chan_f6b --once --s
 
 实时行情缺失、无效个股及缓存质量诊断保留少量代码示例，上限由根配置 `AUTOBUY_DIAGNOSTIC_SAMPLE_LIMIT` 控制。缓存分别记录无历史、历史不足和日期滞后；取回日线数量不等于满足缓存就绪条件的数量。缺失数据仍排除，缓存校验、覆盖率门槛和预热有限续跑规则保持不变。
 
+实时报价批次遇到 SDK 校验异常、部分缺失或无效行时，逐步拆分未取得的证券补采，有效证券不受单只异常牵连。先完成所有首次批次，再补采未取得的证券。补采沿用原任务截止时间，并受 `AUTOBUY_QUOTE_REPAIR_MAX_REQUESTS` 全线程共享请求上限约束（默认 64）；补采另设 `AUTOBUY_QUOTE_REPAIR_MAX_SECONDS` 时段（默认 10 秒），为后续计算预留 `AUTOBUY_QUOTE_ANALYSIS_RESERVE_SECONDS`（默认 20 秒）。剩余补采时间不足已配置网络超时时，不再发起请求，`quote_fetch.repair_time_exhausted` 明确标记这一情况，继续使用已取得的有效数据。父进程硬截止和过期信号拒用仍然生效；仍无法取得的证券继续排除。分项 `quote_fetch` 记录初次/补采请求、批次异常、恢复数量和剩余缺失，错误示例仅保留类型与代码，不写原始异常敏感信息。
+
+全 A 门禁诊断中，`above_ma34` 表示实际价格不低于 MA34，`within_ma34_tolerance` 表示价格满足原有 98% 容差；`min_price_ratio` 给出该口径。交易门禁仍同时要求原有价格容差和均线上行条件，默认比例统一在根配置 `SECTOR_AUTOBUY_ALLA_MA34_MIN_RATIO` 中维护。
+
 联合模式同股合并一次，保留缠论买点证据及原公式标签，综合分按两者较高分加默认 10 分、最高 100 分。
 同账号、日期和时点共用执行记录；切换模式不补买已执行时点，也不绕过未知提交保护。
 未知结果继续使用原请求标识只读核对，不能因重启或更换选股方式重发。
