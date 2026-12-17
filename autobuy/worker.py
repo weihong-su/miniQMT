@@ -118,7 +118,8 @@ def main():
             from .sector.chan import create_scanner, scanner_configs, ChanProvider, strategy_label
             cfg = AppConfig(request["settings"])
             if request.get("timeout_seconds") is not None:
-                cfg.scan.timeout_seconds = min(cfg.scan.timeout_seconds, request["timeout_seconds"])
+                cfg.scan.timeout_seconds = (request["timeout_seconds"] if kind == "prewarm" else
+                                           min(cfg.scan.timeout_seconds, request["timeout_seconds"]))
             provider = None
             progress_lock = threading.Lock()
             def progress_for(selected):

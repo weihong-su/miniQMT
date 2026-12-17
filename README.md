@@ -155,6 +155,8 @@ python scripts/_launcher.py menu  # 等效命令
 | 数据源/通道 | `[n]`-`[p]` | Tushare、文件 IPC、XtTrader 通道总控（直连/HTTP 网关/IPC/RPC） |
 
 
+尾盘共振、缠论与联合任务的缓存预热使用独立 600 秒预算，盘中仍在 14:20 截止；交易扫描保留 120 秒信号有效期与 20 秒提交预留。等待预热重试时，控制台保留“等待有限重试”，下次任务显示实际重试时间。升级后需按原账号、选股方式和模拟/实盘模式重启 autobuy 父进程。详见[自动买入说明](docs/site/miniqmt/autobuy.md#unattended-runtime)。
+
 网关 IPC 控制命令（命令行默认预览，停机后才应用配置）：
 
 ```powershell

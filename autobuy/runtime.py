@@ -337,8 +337,10 @@ class AutoBuyRuntime:
             raise JobCancelled("服务正在停止")
         self.ensure_disk()
         now = now or self.clock()
-        timeout = (self.sector_cfg.scan.timeout_seconds if self.sector_cfg else
-                   config.AUTOBUY_WORKER_TIMEOUT_SECONDS) if timeout is None else timeout
+        if timeout is None:
+            timeout = (config.AUTOBUY_PREWARM_TIMEOUT_SECONDS if kind == "prewarm" else
+                       self.sector_cfg.scan.timeout_seconds if self.sector_cfg else
+                       config.AUTOBUY_WORKER_TIMEOUT_SECONDS)
         if timeout <= 0:
             raise TimeoutError("行情任务已超过执行期限")
         directory = Path(tempfile.mkdtemp(prefix="miniqmt-autobuy-job-"))
@@ -745,11 +747,12 @@ class AutoBuyRuntime:
                 from maintenance import cleanup_autobuy_market_cache
                 result["market_cache"] = cleanup_autobuy_market_cache(self.data_dir / "autobuy_market.db")
             else:
-                timeout = config.AUTOBUY_CALENDAR_TIMEOUT_SECONDS if kind == "calendar" else None
+                timeout = (config.AUTOBUY_PREWARM_TIMEOUT_SECONDS if kind == "prewarm" else
+                           config.AUTOBUY_CALENDAR_TIMEOUT_SECONDS if kind == "calendar" else None)
                 if kind == "prewarm" and now.strftime("%H:%M") < config.AUTOBUY_PREWARM_CUTOFF:
                     cutoff = datetime.combine(now.date(), datetime.strptime(
                         config.AUTOBUY_PREWARM_CUTOFF, "%H:%M").time())
-                    timeout = min(self.sector_cfg.scan.timeout_seconds, (cutoff - now).total_seconds())
+                    timeout = min(timeout, (cutoff - now).total_seconds())
                 value = self.worker(kind, now, timeout)
                 if kind == "calendar":
                     trade_calendar.clear_cache()
@@ -832,8 +835,45 @@ class AutoBuyRuntime:
                 return trigger
         return None
 
+    def _next_prewarm_retry(self, now):
+        """只展示当前实例仍可调度的预热重试，避免误报次日任务。"""
+        if self.sector_cfg is None or self.store is None:
+            return None
+        from .sector.config import find_slot
+        with self.store._lock:
+            rows = self.store.conn.execute(
+                "SELECT job_key,next_retry_at FROM autobuy_jobs WHERE kind='prewarm' "
+                "AND status='retry_wait' AND trade_date=? AND job_key LIKE ? AND attempts<? "
+                "ORDER BY next_retry_at",
+                (now.strftime("%Y-%m-%d"), self.identity + "|%",
+                 min(config.AUTOBUY_PREWARM_MAX_ATTEMPTS, config.AUTOBUY_MAX_RETRIES + 1))).fetchall()
+        for row in rows:
+            target = max(now, datetime.fromisoformat(row["next_retry_at"] or now.isoformat()))
+            if target.date() != now.date() or find_slot(target, self.sector_cfg):
+                continue
+            slot = row["job_key"].split("|", 3)[-1]
+            current = target.strftime("%H:%M")
+            if slot in config.AUTOBUY_PREWARM_TIMES:
+                eligible = (slot <= current < config.AUTOBUY_PREWARM_CUTOFF
+                            if slot < config.AUTOBUY_PREWARM_CUTOFF else current >= slot)
+                if (not eligible or not config.AUTOBUY_ENABLE_AUTOMATIC_PREWARM
+                        or not trade_calendar.is_trading_day(target)):
+                    continue
+            elif not self.manual:
+                request = read_json(self.prewarm_path)
+                if (slot != "manual:" + str(request.get("id", ""))
+                        or request.get("status") not in ("pending", "running", "retry_wait")):
+                    continue
+            if config.is_market_hours() and current >= config.AUTOBUY_PREWARM_CUTOFF:
+                continue
+            return target
+        return None
+
     def next_task(self, now):
         events = []
+        retry = self._next_prewarm_retry(now)
+        if retry is not None:
+            events.append((retry, "缓存预热重试"))
         if self.sector_cfg is not None:
             times = self.sector_cfg.schedule.daily_times
         else:
@@ -870,7 +910,10 @@ class AutoBuyRuntime:
                 else:
                     continue
                 break
-        return min(events)[0].strftime("%m-%d %H:%M") + " " + min(events)[1] if events else "等待交易日历"
+        if not events:
+            return "等待交易日历"
+        stamp, label = min(events)
+        return stamp.strftime("%m-%d %H:%M:%S" if label == "缓存预热重试" else "%m-%d %H:%M") + " " + label
 
     def poll(self, buy_callback):
         now = self.clock()
@@ -911,7 +954,10 @@ class AutoBuyRuntime:
                 and not config.is_market_hours()):
             if self.run_data_job("maintenance", "daily", now):
                 return
-        self.publish(phase="waiting", next_task=self.next_task(now))
+        retry = self._next_prewarm_retry(now)
+        self.publish(phase="retry_wait" if retry is not None else "waiting",
+                     next_retry_at=retry.isoformat() if retry is not None else None,
+                     next_task=self.next_task(now))
 
     def serve(self, buy_callback):
         while not self.stop_event.is_set():

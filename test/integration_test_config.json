@@ -18,6 +18,7 @@
         "test.test_autobuy_joint_runtime",
         "test.test_autobuy_diagnostics_20261215",
         "test.test_autobuy_quote_isolation_20261217",
+        "test.test_autobuy_prewarm_budget_20261217",
         "test.test_chan_unattended_option",
         "test.test_autobuy_unattended",
         "test.test_autobuy_console_20261211",

@@ -255,6 +255,8 @@ Get-Content logs/qmt_trading.log -Wait  # Windows PowerShell
 - `candidate_pool` / `sector_pullback` 必须保留自动来源协议校验、稳定请求标识和服务端先占位后提交。未知结果只读核对，禁止删除未知防重记录或盲目重发。
 - `supervisor.py` 核对进程出生标识，持久化人工停止意图优先于恢复；恢复保留账号和模式。当前恢复任务需要 Windows 用户登录。
 - 尾盘预热使用带校验和、口径和参数签名的缓存，检查点不能覆盖上一份完整快照；Windows 原子替换短暂占用使用有限退避。
+- 预热独立使用 `AUTOBUY_PREWARM_TIMEOUT_SECONDS`（默认 600 秒），盘中仍受 14:20 截止约束；两路采集器须收到完整父预算，不得再被扫描配置压回 300 秒。交易扫描保留 120 秒信号有效期和 20 秒提交预留。
+- 等待预热重试时按持久任务展示阶段与精确到秒的下次时间，过滤失效或不可调度的重试。调度代码与预算更新须重启 autobuy 父进程生效。回归见 `test/test_autobuy_prewarm_budget_20261217.py`。
 - 自有库维护与主程序通过锁和日期标记协调，先备份再分批清理；业务和依赖日志各只有一个写入入口。参数集中在根 `config.py`。
 - 验收见 [无人值守报告](docs/plans/autobuy_unattended_report_20261210.md)：4310 次回归通过，7 天实机连续验收尚未完成。
 

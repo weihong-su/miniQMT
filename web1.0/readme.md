@@ -1,6 +1,6 @@
 # web1.0 说明
 
-当前发布版本：**v3.9.8（2026-12-03）**，统一读取根目录 `release_version.json`。
+当前发布版本：**v3.9.9（2026-12-12）**，统一读取根目录 `release_version.json`；本轮尾盘修正记录在 `CHANGELOG.md` 的 Unreleased。
 
 web1.0 是 miniQMT 当前的 Flask 直连监控界面，由 `web_server.py` 启动并托管 `web1.0/index.html`、`script.js`、`static/tailwind.min.css` 等静态资源。默认监听 `127.0.0.1:5000`；多账号启动时端口按账号顺序递增为 `5000`、`5001`、……
 
@@ -86,6 +86,10 @@ web1.0 是 miniQMT 当前的 Flask 直连监控界面，由 `web_server.py` 启�
 成交流水标签新增 `autobuy` →“自动买入”、`sector_pullback` →“尾盘”。独立服务的模拟选中、提交回执与真实成交是不同阶段；网页刷新或没有成交记录均不能证明未知请求未提交。
 
 服务在 `miniqmt.bat` → **[2] → [w]** 配置和管理，页面自动操作开关只控制是否允许自动交易。尾盘页提供预热、模拟/实盘启动、停止、状态/日志及恢复任务注册；恢复需要当前 Windows 用户登录，人工停止后不自动拉起。`GET /api/status` 的 `capabilities.autobuy_protocol=1` 表示后端协议能力，服务自身的心跳和缓存进度在控制台查看。
+
+缓存预热独立使用根 `config.py` 的 `AUTOBUY_PREWARM_TIMEOUT_SECONDS`（默认 600 秒），盘中仍在 14:20 截止；交易扫描保留 120 秒信号有效期和 20 秒提交预留。等待预热重试时，控制台阶段保留“等待有限重试”，下次任务显示实际重试时间（精确到秒）。网页不负责这些任务的调度。
+
+更新预热预算或调度代码后，按原账号、选股方式和模拟/实盘模式重启 autobuy 父进程；刷新网页或仅重建行情子进程不能使父进程加载修改。
 
 完整参数与回执语义见[自动来源协议](../docs/site/miniqmt/web-api.md#autobuy-protocol)及[常驻运行](../docs/site/miniqmt/autobuy.md#unattended-runtime)。
 

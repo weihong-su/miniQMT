@@ -594,12 +594,15 @@ miniQMT 内部统一使用 `000001.SZ` / `600036.SH` / `920118.BJ` 格式。用�
 
 | 参数 | 默认值 | 用途 |
 | --- | --- | --- |
-| `MINIQMT_AUTOBUY_STRATEGY` | `candidate_pool` | 选择 `candidate_pool` / `sector_pullback` |
+| `MINIQMT_AUTOBUY_STRATEGY` | `candidate_pool` | 选择 `candidate_pool` / `sector_pullback` / `chan_f6b` |
 | `SECTOR_AUTOBUY_TIME` / `SECTOR_AUTOBUY_WINDOW_MINUTES` | `14:30` / `15` | 尾盘时点与窗口 |
 | `SECTOR_AUTOBUY_TOP_N` / `SECTOR_AUTOBUY_MAX_PER_SECTOR` | `3` / `1` | 每轮数量与行业上限 |
 | `SECTOR_AUTOBUY_SIMULATION_MODE` | `true` | 尾盘默认模拟；控制台启动显式传递模式 |
 | `AUTOBUY_ENABLE_AUTOMATIC_PREWARM` | `true` | 环境变量可关闭自动预热 |
 | `AUTOBUY_PREWARM_TIMES` / `AUTOBUY_PREWARM_CUTOFF` | `08:50,13:40,15:40` / `14:20` | 交易日缓存检查时点及盘中截止 |
+| `AUTOBUY_PREWARM_TIMEOUT_SECONDS` | `600` | 独立预热预算（秒），直接修改根 `config.py`；盘中取该值与距离 14:20 剩余时间的较小值，联合两路使用相同父预算 |
+| `SECTOR_AUTOBUY_SCAN_TIMEOUT` | `300` | 尾盘扫描配置上限（秒）；不控制预热，交易扫描还受信号剩余有效期限制 |
+| `SECTOR_AUTOBUY_SIGNAL_MAX_AGE_SECONDS` / `AUTOBUY_SUBMIT_RESERVE_SECONDS` | `120` / `20` | 信号有效期及提交预留（秒），不因扩大预热预算而放宽 |
 | `AUTOBUY_HEARTBEAT_SECONDS` / `AUTOBUY_IDLE_LOG_SECONDS` | `30` / `300` | 状态心跳与正常等待日志间隔，二者分开 |
 | `AUTOBUY_PROGRESS_LOG_SECONDS` / `AUTOBUY_STALL_WARNING_SECONDS` | `15` / `60` | 采集进度限频与无新进度告警阈值；阶段切换和完成不省略 |
 | `AUTOBUY_WORKER_ISSUE_LIMIT` / `AUTOBUY_WORKER_ISSUE_MAX_CHARS` | `8` / `400` | 子进程告警明细上限；保留计数、隐藏凭据并传回主窗口 |
@@ -612,6 +615,8 @@ miniQMT 内部统一使用 `000001.SZ` / `600036.SH` / `920118.BJ` 格式。用�
 | `AUTOBUY_CACHE_CHECKPOINT_STOCKS` / `AUTOBUY_CACHE_MIN_COVERAGE_RATIO` | `100` / `0.99` | 缓存检查点与最低覆盖率，覆盖率剔除正常历史不足股票 |
 | `AUTOBUY_BACKUP_KEEP` / `AUTOBUY_RUN_RETENTION_DAYS` | `7` / `180` | 自有库维护备份份数及完成摘要保留天数 |
 | `AUTOBUY_ATOMIC_RETRY_SECONDS` | `(0.02,0.05,0.1,0.2)` | Windows 原子替换短暂占用退避 |
+
+预热预算和调度代码更新需重启 autobuy 父进程，刷新网页或只启动新行情子进程不能加载父进程修改。仅显式读取环境变量的选项支持 `.env` 覆盖，`AUTOBUY_PREWARM_TIMEOUT_SECONDS` 在根 `config.py` 中设置。
 
 恢复使用保存的业务配置，Token 从当前配置读取；修改筛选参数后应人工停止并重启。常驻交易仍严格检查真实时段；不能用模拟/调试开关强行触发盘外自动买入。完整字段及操作见[自动买入模块](autobuy.md)。
 
