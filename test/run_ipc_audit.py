@@ -116,6 +116,7 @@ def snapshot(source, destination):
             shutil.copy2(path, target)
             if path.suffix == ".py":
                 hashes[str(relative)] = hashlib.sha256(path.read_bytes()).hexdigest()
+    (destination / "data").mkdir(exist_ok=True)
     sample = {"account_id": "IPC_AUDIT_ONLY", "account_type": "STOCK",
               "qmt_path": str(destination / "NO_REAL_QMT")}
     (destination / "account_config.json").write_text(json.dumps(sample), encoding="utf-8")

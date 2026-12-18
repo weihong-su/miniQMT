@@ -3208,8 +3208,11 @@ class GridTradingManager:
                 logger.warning(f"[网格] 下单返回后会话不存在 submit_id={plan['submit_id']}")
                 return False
             if not result or not order_id:
-                logger.error(f"[网格] 重挂下单失败 委托号={parent_order_id}, stock={stock_code}")
-                self._reset_tracker_after_failed_trade_unlocked(session, side)
+                risk_blocked = (not result and plan.get('rejection_detail', {}).get(
+                    'reason_code') == 'risk_limit_exceeded')
+                if not risk_blocked:
+                    logger.error(f"[网格] 重挂下单失败 委托号={parent_order_id}, stock={stock_code}")
+                self._reset_tracker_after_failed_trade_unlocked(session, side, blocked=risk_blocked)
                 return False
 
             accepted = self._mark_order_accepted_unlocked(session, plan, order_id)
@@ -3541,18 +3544,27 @@ class GridTradingManager:
 
     def _submit_grid_order_outside_lock(self, plan: dict):
         """锁外调用券商下单接口。"""
+        rejection_detail = {}
+        with self.lock:
+            plan.pop('rejection_detail', None)
         is_reorder = bool(plan.get('parent_order_id'))
         if is_reorder and not config.is_global_monitor_enabled():
             logger.info(f"[网格] 提交前自动操作已关闭，放弃重挂 委托号={plan['parent_order_id']}")
             return None
         submit = self.executor.buy_stock if plan['side'] == 'BUY' else self.executor.sell_stock
-        return submit(
+        supports_detail = getattr(self.executor, 'supports_buy_rejection_detail', False) is True
+        result = submit(
             stock_code=plan['stock_code'],
             volume=plan['volume'],
             price=plan['order_price'],
             strategy=config.GRID_STRATEGY_NAME,
-            **({'signal_info': {'is_reorder': True}} if is_reorder else {})
+            **({'signal_info': {'is_reorder': True}} if is_reorder else {}),
+            **({'rejection_detail': rejection_detail} if plan['side'] == 'BUY' and supports_detail else {})
         )
+        if rejection_detail:
+            with self.lock:
+                plan['rejection_detail'] = dict(rejection_detail)
+        return result
 
     def _mark_order_accepted_unlocked(self, session: GridSession, plan: dict, order_id: str) -> bool:
         """券商已接受委托后，锁内登记 pending 或按旧模式直接落账。"""
@@ -3583,16 +3595,18 @@ class GridTradingManager:
             trade_id=order_id
         )
 
-    def _reset_tracker_after_failed_trade_unlocked(self, session: GridSession, signal_type: str):
+    def _reset_tracker_after_failed_trade_unlocked(self, session: GridSession, signal_type: str,
+                                                 blocked=False):
         """交易失败后重置追踪器，等待价格重新穿越。"""
         tracker = self.trackers.get(session.id)
         if tracker:
             tracker.waiting_callback = False
             tracker.crossed_level = None
-            logger.info(
-                f"[网格] 交易失败，重置追踪器 waiting_callback=False "
-                f"stock_code={session.stock_code}, signal_type={signal_type}"
-            )
+            if not blocked:
+                logger.info(
+                    f"[网格] 交易失败，重置追踪器 waiting_callback=False "
+                    f"stock_code={session.stock_code}, signal_type={signal_type}"
+                )
 
     def execute_grid_trade(self, signal: dict) -> bool:
         """
@@ -3615,6 +3629,8 @@ class GridTradingManager:
         signal_type = signal.get('signal_type', '')
         stock_code = signal.get('stock_code', '')
         try:
+            with self.lock:
+                signal.pop('execution_blocked', None)
             # 锁外预取外部依赖，避免在网格全局锁内调用持仓/行情/QMT接口。
             position_snapshot = None
             if stock_code:
@@ -3677,13 +3693,18 @@ class GridTradingManager:
                 self.submitting_grid_orders[plan['submit_id']] = plan
 
             # 真正下单发生在锁外，避免QMT卡顿阻塞网格状态机。
+            risk_blocked = False
             if config.ENABLE_SIMULATION_MODE:
                 order_id = f"GRID_SIM_{plan['side']}_{int(time.time()*1000)}"
                 result = order_id
             else:
                 result = self._submit_grid_order_outside_lock(plan)
+                with self.lock:
+                    risk_blocked = (not result and plan.get('rejection_detail', {}).get(
+                        'reason_code') == 'risk_limit_exceeded')
                 if not result:
-                    logger.error(f"[网格] 实盘网格{plan['side']}下单失败: {plan['stock_code']}")
+                    if not risk_blocked:
+                        logger.error(f"[网格] 实盘网格{plan['side']}下单失败: {plan['stock_code']}")
                     result = None
                 order_id = self._extract_order_id(result)
 
@@ -3696,8 +3717,11 @@ class GridTradingManager:
                     return False
 
                 if not result or (plan.get('confirm_by_deal') and not order_id):
-                    logger.warning(f"[网格] 交易执行失败 stock_code={stock_code}, signal_type={signal_type}")
-                    self._reset_tracker_after_failed_trade_unlocked(session, signal_type)
+                    if risk_blocked:
+                        signal['execution_blocked'] = dict(plan['rejection_detail'])
+                    else:
+                        logger.warning(f"[网格] 交易执行失败 stock_code={stock_code}, signal_type={signal_type}")
+                    self._reset_tracker_after_failed_trade_unlocked(session, signal_type, blocked=risk_blocked)
                     self._complete_stop_if_no_open_orders_unlocked(session.id)
                     return False
 

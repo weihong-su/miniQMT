@@ -44,8 +44,13 @@ class TestClientAudit(_IpcSnapshotBase):
 
     def poll_once(self):
         self.trader._poller_stop = False
-        with patch.object(ipc.time, "sleep",
-                          side_effect=lambda _: setattr(self.trader, "_poller_stop", True)):
+        owner, real_sleep = threading.current_thread(), time.sleep
+        def stop_owner(interval):
+            if threading.current_thread() is owner:
+                self.trader._poller_stop = True
+            else:
+                real_sleep(interval)
+        with patch.object(ipc.time, "sleep", side_effect=stop_owner):
             self.trader._deal_poll_loop()
 
     def test_fractional_volume_is_rejected_before_publication(self):
@@ -151,12 +156,20 @@ class TestClientAudit(_IpcSnapshotBase):
         received = []
         self.trader.register_disconnect_callback(lambda: received.append("lost"))
         count = [0]
-        def step(_):
+        owner, real_sleep = threading.current_thread(), time.sleep
+        def step(interval):
+            if threading.current_thread() is not owner:
+                return real_sleep(interval)
             count[0] += 1
             if count[0] >= 4:
                 self.trader._poller_stop = True
         with patch.object(self.trader, "_is_qmt_alive", side_effect=[True, False, True, False]), \
              patch.object(ipc.time, "sleep", side_effect=step):
+            # 模拟其他后台线程在全局 sleep 替身生效时运行。
+            foreign = threading.Thread(target=lambda: [time.sleep(0) for _ in range(4)])
+            foreign.start()
+            foreign.join(3)
+            self.assertFalse(foreign.is_alive())
             self.trader._deal_poll_loop()
         self.assertEqual(received, ["lost", "lost"])
 

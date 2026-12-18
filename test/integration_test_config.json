@@ -77,6 +77,7 @@
         "test.test_grid_trade_rebuild",
         "test.test_grid_order_lifecycle_and_ledger",
         "test.test_grid_live_order_confirmation",
+        "test.test_grid_risk_diagnostics_20261218",
         "test.test_grid_counterparty_price_and_limit_guard",
         "test.test_trade_log_terminology"
       ],

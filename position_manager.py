@@ -5426,7 +5426,7 @@ class PositionManager:
                                     success = self.grid_manager.execute_grid_trade(grid_signal)
                                     if success:
                                         logger.info(f"[网格] {stock_code} 网格交易执行成功: {grid_signal_type}")
-                                    else:
+                                    elif not grid_signal.get('execution_blocked'):
                                         logger.warning(f"[网格] {stock_code} 网格交易执行失败: {grid_signal_type}")
                             except Exception as e:
                                 logger.error(f"[网格] {stock_code} 网格信号检测/执行异常: {e}")

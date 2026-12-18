@@ -1667,21 +1667,30 @@ class TradingExecutor:
 
         return formatted_code
 
+    # 接口能力声明，供网格兼容未接收诊断参数的旧执行器。
+    supports_buy_rejection_detail = True
     _buy_risk_lock = threading.RLock()
 
-    def _reject_auto_buy(self, code, reason):
+    def _reject_auto_buy(self, code, reason, reason_code=None, rejection_detail=None):
         key = "buy_risk:" + settlement_db.get_account_id() + ":" + code
         with self._buy_risk_lock:
+            if rejection_detail is not None:
+                rejection_detail.update(stock_code=code, reason_code=reason_code, message=reason)
             if not hasattr(self, '_buy_risk_rejections'):
                 self._buy_risk_rejections = {}
-            if self._buy_risk_rejections.get(code) != reason:
+            marker = reason_code or reason
+            if self._buy_risk_rejections.get(code) != marker:
                 reset_log_throttle(key)
-            self._buy_risk_rejections[code] = reason
-            log_throttled(logger, logging.WARNING, key, f"[买入敞口拒绝] {code} {reason}")
+            self._buy_risk_rejections[code] = marker
+            tag = f"reason_code={reason_code} " if reason_code else ""
+            log_throttled(logger, logging.WARNING, key, f"[买入敞口拒绝] {code} {tag}{reason}")
         return None
 
-    def _reserve_auto_buy(self, stock_code, price, volume, strategy, price_type=xtc.FIX_PRICE):
+    def _reserve_auto_buy(self, stock_code, price, volume, strategy, price_type=xtc.FIX_PRICE,
+                          rejection_detail=None):
         """按单股全持仓及在途委托预占；未知提交保留，接口失败拒绝新增买入。"""
+        if rejection_detail is not None:
+            rejection_detail.clear()
         code = self._normalize_trade_record_stock_code(stock_code)
         today = datetime.now().strftime('%Y-%m-%d')
         account = settlement_db.get_account_id()
@@ -1845,8 +1854,11 @@ class TradingExecutor:
                 required = volume * reserve_price
                 limit = float(config.MAX_POSITION_VALUE)
                 if not np.isfinite(exposure + required + limit) or limit <= 0 or exposure + required > limit:
+                    reason_code = ("risk_limit_exceeded" if np.isfinite(exposure + required + limit)
+                                   and limit > 0 else None)
                     return self._reject_auto_buy(code, f"持仓及预占={exposure:.2f}, "
-                                                 f"本次={required:.2f}, 单股上限={limit:.2f}")
+                        f"本次={required:.2f}, 单股上限={limit:.2f}",
+                        reason_code=reason_code, rejection_detail=rejection_detail)
                 key = 'RISK_' + str(time.time_ns())
                 self.order_cache[key] = dict(risk_reservation=True, stock_code=code,
                     volume=volume, price=reserve_price, strategy=strategy,
@@ -1855,7 +1867,8 @@ class TradingExecutor:
                 reset_log_throttle("buy_risk:" + account + ":" + code)
                 return key
         except Exception as exc:
-            return self._reject_auto_buy(code, f"风控证据不可用: {exc}")
+            return self._reject_auto_buy(code, f"风控证据不可用: {exc}",
+                                         rejection_detail=rejection_detail)
 
     def _update_buy_reservation(self, key, order_id=None, release=False, request_id=None):
         if not key:
@@ -1869,7 +1882,8 @@ class TradingExecutor:
                     self.order_cache[key]['gateway_request_id'] = request_id
 
     def buy_stock(self, stock_code, volume=None, price=None, amount=None, price_type=xtc.FIX_PRICE,
-                  callback=None, strategy='default', signal_type=None, signal_info=None, request_id=None):
+                  callback=None, strategy='default', signal_type=None, signal_info=None, request_id=None,
+                  rejection_detail=None):
         """
         买入股票
 
@@ -1884,11 +1898,14 @@ class TradingExecutor:
         strategy (str): 策略标识
         signal_type (str): 信号类型（可选，用于委托单跟踪）
         signal_info (dict): 信号详情（可选，用于委托单跟踪）
+        rejection_detail (dict): 调用方独立字典，可选接收提交前风控阻断原因
         
         返回:
         str: 委托编号，失败返回None
         """
         with self.trade_lock:
+            if rejection_detail is not None:
+                rejection_detail.clear()
             risk_key = None
             risk_submitted = False
             try:
@@ -2034,7 +2051,8 @@ class TradingExecutor:
 
                 # 自动买入硬上限独立于可买入检查的异常兜底。
                 if strategy not in ('M_real', 'M_simu', 'manual', 'manual_real', 'manual_simu'):
-                    risk_key = self._reserve_auto_buy(formatted_stock_code, price, volume, strategy, price_type)
+                    risk_key = self._reserve_auto_buy(formatted_stock_code, price, volume, strategy, price_type,
+                        **({"rejection_detail": rejection_detail} if rejection_detail is not None else {}))
                     if risk_key is None:
                         return None
 
