@@ -77,9 +77,10 @@ class AutoBuyRuntime:
         self._worker_progress = None
         self._context = None
         self._last_idle_log = None
+        self._last_idle_stamp = None
         self._last_progress_log = None
         self._last_progress_at = None
-        self._last_progress_stamp = None
+        self._progress_stamps = {}
         self._progress_stalled = False
         self._last_reconcile = 0.0
         self._next_interval = self.clock() + timedelta(minutes=cfg.interval_minutes)
@@ -183,11 +184,13 @@ class AutoBuyRuntime:
                  progress.get("strategy"))
         now = time.monotonic()
         with self._lock:
-            if stamp == self._last_progress_stamp:
+            key = (stamp[0], stamp[3])
+            previous = self._progress_stamps.get(key)
+            if stamp == previous:
                 return False
-            phase_changed = (self._last_progress_stamp is None or
-                             (stamp[0], stamp[3]) != (self._last_progress_stamp[0], self._last_progress_stamp[3]))
-            self._last_progress_stamp = stamp
+            # 按策略和行情阶段识别首次进度，避免两路交替时绕过节流。
+            phase_changed = previous is None
+            self._progress_stamps[key] = stamp
             self._last_progress_at = now
             if self._progress_stalled:
                 logger.info("行情进度已恢复: %s", labels.get(stamp[0], stamp[0]))
@@ -211,11 +214,15 @@ class AutoBuyRuntime:
                     self._progress_stalled = True
                     logger.warning("行情任务暂无新进展，继续等待至任务截止时间；超时将回收并保留检查点")
                 return False
-            if self._last_idle_log is not None and now - self._last_idle_log < config.AUTOBUY_IDLE_LOG_SECONDS:
-                return False
-            self._last_idle_log = now
             cache = self.state.get("cache", {})
             dependency = self.state.get("dependency")
+            stamp = (self.state.get("next_task", "计算中"), cache.get("asof", "未准备"),
+                     bool(cache.get("ready")), dependency)
+            if (stamp == self._last_idle_stamp and self._last_idle_log is not None
+                    and now - self._last_idle_log < config.AUTOBUY_IDLE_LOG_SECONDS):
+                return False
+            self._last_idle_log = now
+            self._last_idle_stamp = stamp
             issue = DEPENDENCY_MESSAGES.get(dependency, dependency)
             level = logging.INFO if dependency in ("ready", "manual", "unverified") else logging.WARNING
             logger.log(level, "%s服务等待: 下次=%s；缓存=%s %s；接口=%s",
@@ -255,7 +262,8 @@ class AutoBuyRuntime:
                 elif dependency not in ("manual", "unverified"):
                     logger.warning("接口检查异常: %s；暂停新增交易，稍后自动复查", message)
             if self.state.get("phase") != previous_phase:
-                logger.info("运行阶段: %s", PHASE_LABELS.get(self.state["phase"], self.state["phase"]))
+                logger.log(logging.DEBUG if self.state["phase"] == "waiting" else logging.INFO,
+                           "运行阶段: %s", PHASE_LABELS.get(self.state["phase"], self.state["phase"]))
 
     def _heartbeat_loop(self):
         last_heartbeat = 0.0
@@ -347,7 +355,7 @@ class AutoBuyRuntime:
         issue_seen = {}
         with self._lock:
             self._last_progress_log = None
-            self._last_progress_stamp = None
+            self._progress_stamps.clear()
             self._last_progress_at = time.monotonic()
             self._progress_stalled = False
         self.publish(progress={}, worker_issues=[], active_task_kind=kind, status="running")
@@ -544,7 +552,7 @@ class AutoBuyRuntime:
                 logger.warning("委托拒绝: %s", result["rejected"])
             analysis = (result.get("provider_stats") or {}).get("analysis", {})
             if analysis:
-                logger.info("筛选统计: 无效或过期=%s；公式未命中=%s；涨停过滤=%s；选择过滤=%s",
+                logger.debug("筛选统计: 无效或过期=%s；公式未命中=%s；涨停过滤=%s；选择过滤=%s",
                             analysis.get("invalid_or_stale", 0), analysis.get("formula_miss", 0),
                             analysis.get("limit_up", 0), result.get("selection_skips", {}))
             stats = result.get("provider_stats") or {}

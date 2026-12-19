@@ -163,3 +163,122 @@ class TestWorkerIssueCapture(unittest.TestCase):
             data = read_json(path)
         self.assertEqual(data["issues"][0]["count"], 3)
         self.assertNotIn("unit-private-secret", json.dumps(data))
+
+
+
+class TestCompactLogging(unittest.TestCase):
+    """验证降噪后状态变化、任务完成和故障诊断仍可见。"""
+
+    setUp = console_tests.TestConsoleRuntime.setUp
+    ready_cache = console_tests.TestConsoleRuntime.ready_cache
+
+    def test_idle_changes_are_visible_before_periodic_interval(self):
+        with patch.object(config, "AUTOBUY_IDLE_LOG_SECONDS", 1800), \
+             patch("autobuy.runtime.time.monotonic", return_value=100), \
+             self.assertLogs("autobuy.runtime", level="INFO") as output:
+            self.runtime.log_heartbeat()
+            for values in (
+                {"next_task": "12-21 08:50 缓存检查"},
+                {"cache": {"asof": "2026-12-18", "ready": True}},
+                {"cache": {"asof": "2026-12-18", "ready": False}},
+                {"dependency": "account_stale"},
+            ):
+                self.runtime.publish(**values)
+                self.assertTrue(self.runtime.log_heartbeat())
+        waits = [line for line in output.output if "服务等待" in line]
+        self.assertEqual(len(waits), 5)
+        self.assertIn("未就绪", waits[-1])
+        self.assertIn("WARNING", waits[-1])
+
+    def test_quiet_idle_keeps_status_fresh_and_periodic_summary(self):
+        with patch.object(config, "AUTOBUY_IDLE_LOG_SECONDS", 1800), \
+             self.assertLogs("autobuy.runtime", level="INFO") as output:
+            with patch("autobuy.runtime.time.monotonic", return_value=100):
+                self.assertTrue(self.runtime.log_heartbeat())
+            before = read_json(self.runtime.status_path)["heartbeat_at"]
+            self.now += timedelta(seconds=31)
+            self.runtime.publish()
+            with patch("autobuy.runtime.time.monotonic", return_value=131):
+                self.assertFalse(self.runtime.log_heartbeat())
+            self.assertNotEqual(read_json(self.runtime.status_path)["heartbeat_at"], before)
+            with patch("autobuy.runtime.time.monotonic", return_value=1899):
+                self.assertFalse(self.runtime.log_heartbeat())
+            with patch("autobuy.runtime.time.monotonic", return_value=1900):
+                self.assertTrue(self.runtime.log_heartbeat())
+        self.assertEqual(len(output.output), 2)
+
+    def test_parallel_strategies_cannot_bypass_progress_throttle(self):
+        with patch.object(config, "AUTOBUY_PROGRESS_LOG_SECONDS", 60), \
+             patch("autobuy.runtime.time.monotonic", return_value=100), \
+             self.assertLogs("autobuy.runtime", level="INFO") as output:
+            for completed in range(1, 26):
+                for strategy in ("尾盘板块共振", "缠论"):
+                    self.runtime.log_progress(dict(
+                        phase="stocks", completed=completed, total=100, strategy=strategy))
+            for _ in range(2):
+                for strategy in ("尾盘板块共振", "缠论"):
+                    self.runtime.log_progress(dict(
+                        phase="stocks", completed=100, total=100, strategy=strategy))
+        self.assertEqual(len(output.output), 4)
+        for strategy in ("尾盘板块共振", "缠论"):
+            rows = [line for line in output.output if strategy in line]
+            self.assertEqual(len(rows), 2)
+            self.assertIn("100/100", rows[-1])
+
+    def test_waiting_phase_still_persists_without_extra_info_line(self):
+        with self.assertLogs("autobuy.runtime", level="INFO") as output:
+            self.runtime.publish(phase="scanning")
+            self.runtime.publish(phase="waiting")
+        self.assertEqual(read_json(self.runtime.status_path)["phase"], "waiting")
+        self.assertEqual(len(output.output), 1)
+        self.assertIn("行情扫描", output.output[0])
+
+    def test_suppressed_progress_still_prevents_false_stall_warning(self):
+        with patch.object(config, "AUTOBUY_PROGRESS_LOG_SECONDS", 60), \
+             patch.object(config, "AUTOBUY_STALL_WARNING_SECONDS", 60):
+            with patch("autobuy.runtime.time.monotonic", return_value=100):
+                self.runtime.log_progress(dict(phase="stocks", completed=1, total=100))
+            with patch("autobuy.runtime.time.monotonic", return_value=150):
+                self.assertFalse(self.runtime.log_progress(
+                    dict(phase="stocks", completed=2, total=100)))
+            self.runtime._process = object()
+            try:
+                with self.assertLogs("autobuy.runtime", level="WARNING") as output:
+                    with patch("autobuy.runtime.time.monotonic", return_value=200):
+                        self.runtime.log_heartbeat()
+                    with patch("autobuy.runtime.time.monotonic", return_value=211):
+                        self.runtime.log_heartbeat()
+                        self.runtime.log_heartbeat()
+                self.assertEqual(len(output.output), 1)
+                with patch("autobuy.runtime.time.monotonic", return_value=212), \
+                     self.assertLogs("autobuy.runtime", level="INFO") as output:
+                    self.runtime.log_progress(dict(phase="stocks", completed=3, total=100))
+                self.assertTrue(any("已恢复" in line for line in output.output))
+            finally:
+                self.runtime._process = None
+
+    def test_next_worker_keeps_first_progress_for_same_strategy_and_phase(self):
+        command = (
+            "import json,pickle,sys; from pathlib import Path; "
+            "r=json.loads(Path(sys.argv[1]).read_text()); "
+            "Path(r['progress']).write_text(json.dumps({'phase':'stocks','completed':1,"
+            "'total':2,'strategy':'chan'})); "
+            "Path(r['result']).write_bytes(pickle.dumps({}))")
+        self.runtime.worker_command = [sys.executable, "-c", command]
+        with self.assertLogs("autobuy.runtime", level="INFO") as output:
+            self.runtime.worker("prewarm", timeout=5)
+            self.runtime.worker("prewarm", timeout=5)
+        progress = [line for line in output.output if "行情进度:" in line]
+        self.assertEqual(len(progress), 2)
+
+    def test_selection_summary_keeps_both_parts_without_repeated_totals(self):
+        result = {"status": "completed", "checked": 100, "candidates": 1, "passed": 1,
+                  "bought": ["000001.SZ"], "market_gate": {"passed": True},
+                  "provider_stats": {"strategy": "both", "analysis": {"formula_miss": 99},
+                      "ma20_pullback": {"analysis": {"total": 60, "candidates": 1}},
+                      "chan_f6b": {"analysis": {"total": 40, "candidates": 0}}}}
+        with self.assertLogs("autobuy.runtime", level="INFO") as output:
+            self.runtime.log_task_result("buy", result, None)
+        self.assertTrue(any("选股结束" in line for line in output.output))
+        self.assertEqual(sum("策略分项" in line for line in output.output), 2)
+        self.assertFalse(any("筛选统计" in line for line in output.output))

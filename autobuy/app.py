@@ -500,7 +500,7 @@ def main() -> int:
         with AutoBuyRuntime(cfg, active_sector, manual=args.once or args.prewarm,
                             recovering=args.resume_profile) as runtime:
             _log_startup_banner(cfg, active_sector)
-            logger.info("独立服务运行中；按 Ctrl+C 或控制台停止入口安全退出。行情进度与心跳持续显示。")
+            logger.info("独立服务运行中；按 Ctrl+C 或控制台停止入口安全退出。状态心跳持续更新，日志按需输出。")
             if not args.resume_profile and not args.once and not args.prewarm:
                 from .locking import write_json
                 write_json(runtime.data_dir / ".autobuy_restarts.json", {"attempts": []})
