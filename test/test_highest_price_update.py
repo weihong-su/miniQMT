@@ -9,6 +9,9 @@
 import sys
 import os
 import time
+import sqlite3
+import threading
+import unittest
 import pandas as pd
 from unittest.mock import patch, MagicMock
 
@@ -147,3 +150,135 @@ class TestHighestPriceUpdate(TestBase):
         row = cursor.fetchone()
         self.assertIsNotNone(row)
         self.assertAlmostEqual(row[0], 12.97, places=2)
+
+
+
+class TestHighestPriceWriteSafety(unittest.TestCase):
+    """真实内存库验证浮点噪音、版本通知与旧快照写回。"""
+
+    def setUp(self):
+        self.pm = PositionManager.__new__(PositionManager)
+        self.pm.memory_conn = sqlite3.connect(":memory:")
+        self.pm.memory_conn_lock = threading.RLock()
+        self.pm.memory_conn.execute(
+            "CREATE TABLE positions (stock_code TEXT PRIMARY KEY, highest_price REAL, "
+            "open_date TEXT, last_update TEXT)")
+        self.pm.memory_conn.execute(
+            "INSERT INTO positions VALUES (?, ?, ?, ?)",
+            ("001306", 72.07, "2026-11-20 14:43:45", "未更新"))
+        self.pm.memory_conn.commit()
+        self.pm.get_all_positions = self.positions
+        self.pm.history_high_cache = {}
+        self.pm.history_high_cache_ttl = 3600
+        self.pm.data_manager = MagicMock()
+        self.pm.data_manager.get_history_data_from_db.return_value = pd.DataFrame({"high": [72.07]})
+        self.pm._increment_data_version = MagicMock()
+        self.trade_time = patch("position_manager.config.is_trade_time", return_value=False)
+        self.trade_time.start()
+        self.addCleanup(self.trade_time.stop)
+        self.addCleanup(self.pm.memory_conn.close)
+
+    def positions(self):
+        with self.pm.memory_conn_lock:
+            return pd.read_sql_query("SELECT * FROM positions", self.pm.memory_conn)
+
+    def price(self):
+        return self.pm.memory_conn.execute("SELECT highest_price FROM positions").fetchone()[0]
+
+    def test_float_tail_does_not_write_or_log_unchanged_price(self):
+        self.pm.data_manager.get_history_data_from_db.return_value = pd.DataFrame(
+            {"high": [72.07000000000001]})
+        before = self.pm.memory_conn.total_changes
+        with patch("position_manager.logger.info") as output:
+            for _ in range(3):
+                self.pm.update_all_positions_highest_price()
+        self.assertEqual(self.price(), 72.07)
+        self.assertEqual(self.pm.memory_conn.total_changes, before)
+        self.pm._increment_data_version.assert_not_called()
+        output.assert_not_called()
+
+    def test_new_high_is_written_once_and_notifies_version(self):
+        self.pm.data_manager.get_history_data_from_db.return_value = pd.DataFrame({"high": [72.08]})
+        with patch("position_manager.logger.info") as output:
+            self.pm.update_all_positions_highest_price()
+            self.pm.update_all_positions_highest_price()
+        self.assertEqual(self.price(), 72.08)
+        self.pm._increment_data_version.assert_called_once_with()
+        self.assertEqual(output.call_count, 1)
+
+    def test_live_tick_tail_notifies_only_on_first_new_high(self):
+        self.pm.data_manager.get_latest_data.return_value = {"high": 72.08000000000001}
+        with patch("position_manager.config.is_trade_time", return_value=True), \
+             patch("position_manager.logger.info") as output:
+            self.pm.update_all_positions_highest_price()
+            self.pm.update_all_positions_highest_price()
+        self.assertEqual(self.price(), 72.08)
+        self.assertEqual(self.pm.data_manager.get_latest_data.call_count, 2)
+        self.pm._increment_data_version.assert_called_once_with()
+        self.assertEqual(output.call_count, 1)
+
+    def test_stale_snapshot_cannot_lower_a_concurrent_new_high(self):
+        def history(**kwargs):
+            with self.pm.memory_conn_lock:
+                self.pm.memory_conn.execute("UPDATE positions SET highest_price=75.12")
+                self.pm.memory_conn.commit()
+            return pd.DataFrame({"high": [73.52]})
+        self.pm.data_manager.get_history_data_from_db.side_effect = history
+        with patch("position_manager.logger.info") as output:
+            self.pm.update_all_positions_highest_price()
+        self.assertEqual(self.price(), 75.12)
+        self.pm._increment_data_version.assert_not_called()
+        output.assert_not_called()
+
+    def test_concurrent_equal_high_does_not_emit_duplicate_change(self):
+        def history(**kwargs):
+            with self.pm.memory_conn_lock:
+                self.pm.memory_conn.execute("UPDATE positions SET highest_price=73.52")
+                self.pm.memory_conn.commit()
+            return pd.DataFrame({"high": [73.52]})
+        self.pm.data_manager.get_history_data_from_db.side_effect = history
+        with patch("position_manager.logger.info") as output:
+            self.pm.update_all_positions_highest_price()
+        self.assertEqual(self.price(), 73.52)
+        self.pm._increment_data_version.assert_not_called()
+        output.assert_not_called()
+
+    def test_removed_position_is_not_reported_as_updated(self):
+        def history(**kwargs):
+            with self.pm.memory_conn_lock:
+                self.pm.memory_conn.execute("DELETE FROM positions")
+                self.pm.memory_conn.commit()
+            return pd.DataFrame({"high": [73.52]})
+        self.pm.data_manager.get_history_data_from_db.side_effect = history
+        with patch("position_manager.logger.info") as output:
+            self.pm.update_all_positions_highest_price()
+        self.assertTrue(self.positions().empty)
+        self.pm._increment_data_version.assert_not_called()
+        output.assert_not_called()
+
+    def test_nonfinite_or_negative_history_does_not_overwrite_price(self):
+        for high in (float("inf"), float("-inf"), float("nan"), -1):
+            with self.subTest(high=high):
+                self.pm.history_high_cache.clear()
+                self.pm.data_manager.get_history_data_from_db.return_value = pd.DataFrame({"high": [high]})
+                self.pm.data_manager.download_history_data.return_value = pd.DataFrame({"high": [high]})
+                with patch("position_manager.logger.info") as output:
+                    self.pm.update_all_positions_highest_price()
+                self.assertEqual(self.price(), 72.07)
+                self.pm._increment_data_version.assert_not_called()
+                output.assert_not_called()
+
+    def test_lower_history_keeps_existing_high(self):
+        self.pm.data_manager.get_history_data_from_db.return_value = pd.DataFrame({"high": [70.5]})
+        with patch("position_manager.logger.info") as output:
+            self.pm.update_all_positions_highest_price()
+        self.assertEqual(self.price(), 72.07)
+        self.pm._increment_data_version.assert_not_called()
+        output.assert_not_called()
+
+    def test_null_high_is_initialized_and_notifies_version(self):
+        self.pm.memory_conn.execute("UPDATE positions SET highest_price=NULL")
+        self.pm.memory_conn.commit()
+        self.pm.update_all_positions_highest_price()
+        self.assertEqual(self.price(), 72.07)
+        self.pm._increment_data_version.assert_called_once_with()

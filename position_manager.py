@@ -2355,21 +2355,27 @@ class PositionManager:
                         if current_high_price and current_high_price > highest_price:
                             highest_price = current_high_price
                 
-                if highest_price > current_highest_price:
-                    # 更新持仓"最高价"信息（P0修复: 添加锁保护）
+                # 比较与存储采用相同精度，避免行情浮点尾差反复写回相同价格。
+                highest_price = round(float(highest_price), 2)
+                if math.isfinite(highest_price) and highest_price > current_highest_price:
+                    # 条件更新保护采集期间其他线程写入的新高，最高价只能上升。
                     with self.memory_conn_lock:
                         cursor = self.memory_conn.cursor()
                         cursor.execute("""
                             UPDATE positions
                             SET highest_price = ?, last_update = ?
-                            WHERE stock_code = ?
+                            WHERE stock_code = ? AND (highest_price IS NULL OR highest_price < ?)
                         """, (
-                            round(highest_price, 2),
+                            highest_price,
                             datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                            stock_code
+                            stock_code,
+                            highest_price
                         ))
                         self.memory_conn.commit()
-                    logger.info(f"更新 {stock_code} 的最高价为 {highest_price:.2f}")    
+                        updated = cursor.rowcount > 0
+                    if updated:
+                        self._increment_data_version()
+                        logger.info(f"更新 {stock_code} 的最高价为 {highest_price:.2f}")
                
         except Exception as e:
             logger.error(f"更新所有持仓的最高价时出错: {str(e)}")
