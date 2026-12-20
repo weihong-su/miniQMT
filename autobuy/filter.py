@@ -16,6 +16,7 @@ check() 返回 (passed, reason_dict)，reason 含每项条件实际值与通过�
 """
 from __future__ import annotations
 
+from datetime import datetime
 from .config import AutoBuyConfig, get_autobuy_logger
 
 logger = get_autobuy_logger("autobuy.filter")
@@ -24,6 +25,78 @@ logger = get_autobuy_logger("autobuy.filter")
 _PRICE_EPS = 0.001
 # 偏离度比较容差: 10.5/10.0-1 = 0.050000000000000044，直接比较会误拒恰好在界上的价格
 _DEVIATION_EPS = 1e-9
+
+
+def _sort_history_asc(df):
+    """有日期列时将历史行情按日期升序排列。"""
+    if df is not None and not getattr(df, "empty", True) and "date" in df.columns:
+        return df.sort_values("date").reset_index(drop=True)
+    return df
+
+
+def _append_intraday_close_for_ma(df, price: float):
+    """将实时价作为当日收盘价参与均线计算，已有当日记录时更新副本。"""
+    import pandas as pd
+
+    if df is None or getattr(df, "empty", True) or "close" not in df.columns or price <= 0:
+        return df
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    if "date" in df.columns and len(df) > 0:
+        last_date = str(df["date"].iloc[-1]).strip()[:10]
+        if last_date >= today_str:
+            out = df.copy()
+            out.iloc[-1, out.columns.get_loc("close")] = float(price)
+            return out
+    new_row = {"close": float(price)}
+    if "date" in df.columns:
+        new_row["date"] = today_str
+    return pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
+
+
+def score_candidate_reason(reason: dict) -> float:
+    """根据均线偏离、涨幅和上影线、当日量比及换手率计算 0～100 分。"""
+    score = 0.0
+    dev20 = reason.get("price_to_ma20_deviation")
+    if dev20 is not None:
+        score += max(0.0, 30.0 - abs(float(dev20) - 0.03) * 600.0)
+    else:
+        score += 12.0
+
+    pct = reason.get("pct_change")
+    if pct is not None:
+        pct_v = float(pct)
+        if 0.0 <= pct_v <= 0.045:
+            score += 15.0
+        elif pct_v > -0.01:
+            score += 7.0
+    if reason.get("body_yang") is True:
+        score += 5.0
+    ush = reason.get("upper_shadow_ratio")
+    if ush is not None:
+        score += max(0.0, 5.0 * (1.0 - min(1.0, float(ush) / 0.5)))
+
+    vrt = reason.get("today_volume_ratio")
+    if vrt is not None:
+        vrt_v = float(vrt)
+        if vrt_v < 0.85:
+            score += 25.0
+        elif vrt_v < 1.05:
+            score += 18.0
+        elif vrt_v < 1.35:
+            score += 8.0
+    else:
+        score += 10.0
+
+    if reason.get("ma8_gt_ma20") is True:
+        score += 10.0
+    trn = reason.get("turnover_rate")
+    if trn is not None:
+        trn_v = float(trn)
+        if 0.03 <= trn_v <= 0.10:
+            score += 10.0
+        elif trn_v <= 0.15:
+            score += 5.0
+    return round(score, 2)
 MARKET_INDEX_CODES = ("999999", "399001", "399005")
 _MARKET_INDEX_XT_CODES = {
     "999999": "999999.SH",
@@ -174,13 +247,14 @@ class BuyConditionFilter:
                 reason["failed"].append("已涨停")
                 return False, reason
 
-        # --- 取历史K线 (算 MA8 / 前5日均量) ---
+        # --- 取历史K线 (按日期升序排列，彻底规避 Tushare 降序倒置 Bug) ---
         df = self.dm.download_history_data(code, period="day")
         if df is None or getattr(df, "empty", True) or "close" not in df.columns:
             reason["failed"].append("无有效历史K线")
             return False, reason
+        df = _sort_history_asc(df)
 
-        # --- 换手率 ---
+        # --- 换手率 (支持下限与 OptA2 上限封顶) ---
         if cfg.enable_turnover_rate:
             float_vol = _first_positive(detail, ("FloatVolume", "FloatVol", "流通股本", "流通股", "FloatA"))
             if float_vol and today_volume > 0:
@@ -188,11 +262,25 @@ class BuyConditionFilter:
                 reason["turnover_rate"] = round(turnover, 4)
                 if turnover < cfg.min_turnover_rate:
                     reason["failed"].append(f"换手率{turnover:.2%}<{cfg.min_turnover_rate:.2%}")
+                if getattr(cfg, "max_turnover_rate", 0.0) > 0 and turnover > cfg.max_turnover_rate:
+                    reason["failed"].append(f"换手率{turnover:.2%}>{cfg.max_turnover_rate:.2%}")
             else:
                 reason["turnover_rate"] = None
                 reason["failed"].append("换手率无法计算(缺流通股本或成交量)")
 
-        # --- 盘中累计量比 (当日量 / 前5个完整交易日均量；未按时间折算，默认关闭) ---
+        # --- 盘中累计量比 (旧接口保持兼容；另计算 today_volume_ratio 供 OptA2 上限与打分使用) ---
+        if "volume" in df.columns and len(df) >= 5 and today_volume > 0:
+            avg5_completed = float(df["volume"].iloc[-5:].mean())
+            if avg5_completed > 0:
+                reason["today_volume_ratio"] = round(today_volume / avg5_completed, 3)
+                if (
+                    getattr(cfg, "max_today_volume_ratio", 0.0) > 0
+                    and (today_volume / avg5_completed) > cfg.max_today_volume_ratio
+                ):
+                    reason["failed"].append(
+                        f"当日量比{today_volume / avg5_completed:.2f}>{cfg.max_today_volume_ratio}"
+                    )
+
         if cfg.enable_volume_ratio:
             if "volume" in df.columns and len(df) >= 6 and today_volume > 0:
                 avg5 = float(df["volume"].iloc[-6:-1].mean())
@@ -228,20 +316,50 @@ class BuyConditionFilter:
                         f"未全部>={cfg.min_recent_volume_ratio}"
                     )
 
-        # --- 涨幅 (可选) ---
-        if cfg.enable_pct_change:
-            if last_close > 0:
-                pct = (price - last_close) / last_close
-                reason["pct_change"] = round(pct, 4)
-                if pct < cfg.min_pct_change:
-                    reason["failed"].append(f"涨幅{pct:.2%}<{cfg.min_pct_change:.2%}")
-            else:
-                reason["pct_change"] = None
-                reason["failed"].append("涨幅无法计算(无前收价)")
+        # --- 涨幅区间与K线实体/上影线质量 ---
+        max_pct_chg = getattr(cfg, "max_pct_change", 0.0)
+        if last_close > 0:
+            pct = (price - last_close) / last_close
+            reason["pct_change"] = round(pct, 4)
+            if cfg.enable_pct_change and pct < cfg.min_pct_change:
+                reason["failed"].append(f"涨幅{pct:.2%}<{cfg.min_pct_change:.2%}")
+            if max_pct_chg > 0 and pct > max_pct_chg:
+                reason["failed"].append(f"涨幅{pct:.2%}>{max_pct_chg:.2%}")
+        elif cfg.enable_pct_change or max_pct_chg > 0:
+            reason["pct_change"] = None
+            reason["failed"].append("涨幅无法计算(无前收价)")
+
+        q_open = float(quote.get("open", 0) or 0)
+        q_high = float(quote.get("high", 0) or 0)
+        q_low = float(quote.get("low", 0) or 0)
+        if q_open > 0:
+            reason["body_yang"] = price > q_open
+        if q_open > 0 and q_high > q_low > 0:
+            upper_shadow = (q_high - max(q_open, price)) / (q_high - q_low)
+            reason["upper_shadow_ratio"] = round(upper_shadow, 4)
+            if (
+                getattr(cfg, "max_upper_shadow_ratio", 0.0) > 0
+                and upper_shadow > cfg.max_upper_shadow_ratio
+            ):
+                reason["failed"].append(
+                    f"上影线占比{upper_shadow:.2%}>{cfg.max_upper_shadow_ratio:.2%}"
+                )
+
+        # --- 前 20 日累计涨幅上限 (防高位追涨接盘) ---
+        if getattr(cfg, "max_20d_return", 0.0) > 0:
+            closes_asc = df["close"].astype(float)
+            if len(closes_asc) >= 21 and float(closes_asc.iloc[-21]) > 0:
+                ret_20d = float(closes_asc.iloc[-1]) / float(closes_asc.iloc[-21]) - 1.0
+                reason["ret_20d"] = round(ret_20d, 4)
+                if ret_20d > cfg.max_20d_return:
+                    reason["failed"].append(f"20日涨幅{ret_20d:.2%}>{cfg.max_20d_return:.2%}")
+
+        df_ma = _append_intraday_close_for_ma(df, price) if getattr(cfg, "use_intraday_ma", False) else df
 
         # --- MA8 方向 / 价格相对 MA8 ---
-        if cfg.enable_ma8_uptrend or cfg.enable_price_below_ma8_ratio:
-            ma = df["close"].rolling(8).mean()
+        ma8_now = None
+        if cfg.enable_ma8_uptrend or cfg.enable_price_below_ma8_ratio or getattr(cfg, "require_ma8_gt_ma20", False):
+            ma = df_ma["close"].astype(float).rolling(8).mean()
             if len(ma) >= 9 and ma.iloc[-1] == ma.iloc[-1] and ma.iloc[-2] == ma.iloc[-2]:  # 非NaN
                 ma8_now = float(ma.iloc[-1])
                 ma8_prev = float(ma.iloc[-2])
@@ -261,43 +379,60 @@ class BuyConditionFilter:
                 reason["ma8"] = None
                 reason["failed"].append("MA8无法计算(历史数据不足)")
 
-        # --- MA20 区间: 买入点须落在 MA20 的 [min, max] 偏离区间内 ---
-        # 偏离度 = 现价/MA20 - 1。下界拦"跌离均线太远"(趋势走坏)，
-        # 上界拦"追高偏离太多"(回踩风险)，与 MA8 的单边上限互补。
-        if cfg.enable_ma20_range:
-            ma20 = df["close"].rolling(20).mean()
-            ma20_now = float(ma20.iloc[-1]) if len(ma20) >= 20 else float("nan")
-            if ma20_now == ma20_now and ma20_now > 0:  # 非 NaN 且为正
+        # --- MA20 区间 & MA8 > MA20 多头排列确认 ---
+        ma20_now = None
+        if cfg.enable_ma20_range or getattr(cfg, "require_ma8_gt_ma20", False):
+            ma20 = df_ma["close"].astype(float).rolling(20).mean()
+            ma20_val = float(ma20.iloc[-1]) if len(ma20) >= 20 else float("nan")
+            if ma20_val == ma20_val and ma20_val > 0:  # 非 NaN 且为正
+                ma20_now = ma20_val
                 deviation = price / ma20_now - 1
                 reason["ma20"] = round(ma20_now, 3)
                 reason["price_to_ma20_deviation"] = round(deviation, 4)
-                lo, hi = cfg.min_price_to_ma20_deviation, cfg.max_price_to_ma20_deviation
-                if not (lo - _DEVIATION_EPS <= deviation <= hi + _DEVIATION_EPS):
-                    reason["failed"].append(
-                        f"现价偏离MA20 {deviation:+.2%} 不在[{lo:+.1%},{hi:+.1%}]"
-                    )
+                if cfg.enable_ma20_range:
+                    lo, hi = cfg.min_price_to_ma20_deviation, cfg.max_price_to_ma20_deviation
+                    if not (lo - _DEVIATION_EPS <= deviation <= hi + _DEVIATION_EPS):
+                        reason["failed"].append(
+                            f"现价偏离MA20 {deviation:+.2%} 不在[{lo:+.1%},{hi:+.1%}]"
+                        )
             else:
                 reason["ma20"] = None
                 reason["failed"].append("MA20无法计算(历史数据不足)")
 
+        if getattr(cfg, "require_ma8_gt_ma20", False):
+            if ma8_now is not None and ma20_now is not None:
+                ma8_gt = ma8_now > ma20_now
+                reason["ma8_gt_ma20"] = ma8_gt
+                if not ma8_gt:
+                    reason["failed"].append(f"MA8({ma8_now:.3f})<=MA20({ma20_now:.3f})")
+            else:
+                reason["ma8_gt_ma20"] = False
+                reason["failed"].append("MA8>MA20无法计算(历史数据不足)")
+        elif ma8_now is not None and ma20_now is not None:
+            reason["ma8_gt_ma20"] = ma8_now > ma20_now
+
+        reason["score"] = score_candidate_reason(reason)
         passed = len(reason["failed"]) == 0
         return passed, reason
 
 
 class MarketIndexFilter:
-    """大盘指数门禁: 三个指数中至少一个 MA5 向上才允许自动买入。"""
+    """大盘指数门禁: 至少 min_up_count 个指数 MA5 向上才允许自动买入。"""
 
-    def __init__(self, data_manager, index_codes=MARKET_INDEX_CODES):
+    def __init__(self, data_manager, index_codes=MARKET_INDEX_CODES, min_up_count: int = 1):
         self.dm = data_manager
         self.index_codes = tuple(index_codes)
+        self.min_up_count = max(1, int(min_up_count))
 
     def check(self) -> tuple:
         """返回 (是否通过, 详情)。
 
-        MA5 向上定义为最近一个 MA5 大于前一个 MA5。任一指数满足即通过。
+        MA5 向上定义为最近一个 MA5 大于前一个 MA5。需至少 min_up_count 个指数满足。
         """
         details = {}
         failed = []
+        passed_indices = []
+        required = min(self.min_up_count, max(1, len(self.index_codes)))
         for raw_code in self.index_codes:
             aliases = _MARKET_INDEX_ALIASES.get(raw_code, (_MARKET_INDEX_XT_CODES.get(raw_code, raw_code),))
             df = None
@@ -320,6 +455,8 @@ class MarketIndexFilter:
                 failed.append(f"{raw_code}历史数据不足")
                 continue
 
+            # 修复 Tushare 降序倒置均线 Bug: 统一按日期升序
+            df = _sort_history_asc(df)
             close = df["close"].astype(float)
             ma5 = close.rolling(5).mean()
             if len(ma5) < 6 or ma5.iloc[-1] != ma5.iloc[-1] or ma5.iloc[-2] != ma5.iloc[-2]:
@@ -338,15 +475,24 @@ class MarketIndexFilter:
                 "ma5_up": ma5_up,
             }
             if ma5_up:
-                return True, {
-                    "passed": True,
-                    "passed_index": raw_code,
-                    "details": details,
-                }
-            failed.append(f"{raw_code} MA5未向上")
+                passed_indices.append(raw_code)
+                if len(passed_indices) >= required:
+                    return True, {
+                        "passed": True,
+                        "passed_index": passed_indices[0],
+                        "passed_indices": passed_indices,
+                        "passed_count": len(passed_indices),
+                        "required_count": required,
+                        "details": details,
+                    }
+            else:
+                failed.append(f"{raw_code} MA5未向上")
 
         return False, {
             "passed": False,
+            "passed_indices": passed_indices,
+            "passed_count": len(passed_indices),
+            "required_count": required,
             "failed": failed,
             "details": details,
         }

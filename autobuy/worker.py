@@ -68,7 +68,9 @@ def candidate_scan(request):
         return result
     dm = get_data_manager()
     try:
-        market_ok, reason = MarketIndexFilter(dm).check()
+        market_ok, reason = MarketIndexFilter(
+            dm, min_up_count=getattr(cfg, "min_index_ma5_up_count", 1)
+        ).check()
         result["market_filter"] = reason
         if not market_ok:
             if not any("ma5" in value for value in reason.get("details", {}).values()):
@@ -79,18 +81,27 @@ def candidate_scan(request):
         eligible = [code for code in codes if normalize_code(code) not in excluded]
         random.shuffle(eligible)
         condition = BuyConditionFilter(cfg, dm)
-        for code in eligible:
-            if len(result["chosen"]) >= cfg.max_buys_per_run:
+        use_score = getattr(cfg, "selection_mode", "random") == "score"
+        scan_pool = eligible[:max(1, int(getattr(cfg, "score_scan_limit", 50)))] if use_score else eligible
+        scored_hits = []
+        for code in scan_pool:
+            if not use_score and len(result["chosen"]) >= cfg.max_buys_per_run:
                 break
             ok, detail = condition.check(code)
             result["decisions"].append((code, ok, detail))
             result["checked"] += 1
             if ok:
-                result["chosen"].append(code)
+                if use_score:
+                    scored_hits.append((float(detail.get("score", 0.0)), code))
+                else:
+                    result["chosen"].append(code)
             atomic_json(request["progress"], {"phase": "candidate_scan",
-                "completed": result["checked"], "total": len(eligible),
+                "completed": result["checked"], "total": len(scan_pool),
                 "updated_at": datetime.now().isoformat()})
-        result["passed"] = len(result["chosen"])
+        if use_score and scored_hits:
+            scored_hits.sort(key=lambda item: (-item[0], item[1]))
+            result["chosen"] = [code for _, code in scored_hits[:cfg.max_buys_per_run]]
+        result["passed"] = len(scored_hits) if use_score else len(result["chosen"])
         return result
     finally:
         dm.close()

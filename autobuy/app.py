@@ -66,7 +66,9 @@ class AutoBuyApp:
         from data_manager import get_data_manager
         self.dm = get_data_manager()
         self.filter = BuyConditionFilter(cfg, self.dm)
-        self.market_filter = MarketIndexFilter(self.dm)
+        self.market_filter = MarketIndexFilter(
+            self.dm, min_up_count=getattr(cfg, "min_index_ma5_up_count", 1)
+        )
 
         # 调度状态
         self._fired_daily = set()        # 当日已触发的 (h, m)
@@ -173,11 +175,18 @@ class AutoBuyApp:
         # 且无需检查整个候选池(可能数百只)。
         random.shuffle(eligible)
         need = self.cfg.max_buys_per_run
+        use_score = getattr(self.cfg, "selection_mode", "random") == "score"
+        scan_pool = (
+            eligible[:max(1, int(getattr(self.cfg, "score_scan_limit", 50)))]
+            if use_score
+            else eligible
+        )
         chosen = []
+        scored_hits = []
         checked = 0
         failures = []  # (code, 原因) 供"本轮无标的通过"时给日志留样本
-        for code in eligible:
-            if len(chosen) >= need:
+        for code in scan_pool:
+            if not use_score and len(chosen) >= need:
                 break
             checked += 1
             try:
@@ -187,14 +196,22 @@ class AutoBuyApp:
                 logger.error(f"{code} 条件检查异常: {e}")
             self.store.record_decision(run_time, code, ok, reason)
             if ok:
-                chosen.append(code)
-                logger.info(f"  ✓ {code} 通过条件检查")
+                sc = float(reason.get("score", 0.0))
+                if use_score:
+                    scored_hits.append((sc, code))
+                    logger.info(f"  ✓ {code} 通过条件检查 (score={sc:.2f})")
+                else:
+                    chosen.append(code)
+                    logger.info(f"  ✓ {code} 通过条件检查")
             else:
                 failed = reason.get("failed") or []
                 failures.append((code, "/".join(failed) or "未通过"))
                 logger.debug(f"  ✗ {code} 未通过: {failed}")
+        if use_score and scored_hits:
+            scored_hits.sort(key=lambda item: (-item[0], item[1]))
+            chosen = [code for _, code in scored_hits[:need]]
         status["checked"] = checked
-        status["passed"] = len(chosen)
+        status["passed"] = len(scored_hits) if use_score else len(chosen)
         logger.info(
             f"惰性检查: 合格标的 {len(eligible)} 只，检查 {checked} 只，"
             f"命中 {len(chosen)}/{need} 只: {chosen}"

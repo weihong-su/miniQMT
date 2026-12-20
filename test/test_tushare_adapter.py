@@ -208,6 +208,52 @@ class TestTushareHistoryData(TestBase):
         mock_pro.fund_daily.assert_called_once()
         mock_pro.daily.assert_not_called()
 
+    def test_download_history_descending_dates_are_sorted(self):
+        """降序日线应按日期升序返回，最新收盘价位于末行。"""
+        mock_pro = self._make_mock_pro()
+        mock_pro.daily.return_value = mock_pro.daily.return_value.iloc[::-1]
+        mock_pro.adj_factor.return_value = pd.DataFrame()
+        self._mock_tushare_pro(mock_pro)
+
+        df = self.dm._download_history_tushare(
+            '000001.SZ', start_date='20260701', end_date='20260702')
+
+        self.assertEqual(df['date'].tolist(), ['2026-07-01', '2026-07-02'])
+        self.assertAlmostEqual(df['close'].iloc[-1], 10.8)
+
+    def test_download_history_adjusts_ohlc_with_latest_factor(self):
+        """前复权只调整价列，保留成交量、成交额和最新价格。"""
+        mock_pro = self._make_mock_pro()
+        mock_pro.daily.return_value = mock_pro.daily.return_value.iloc[::-1]
+        mock_pro.adj_factor.return_value = pd.DataFrame({
+            'trade_date': ['20260702', '20260701'], 'adj_factor': [2.0, 1.0]})
+        self._mock_tushare_pro(mock_pro)
+
+        df = self.dm._download_history_tushare(
+            '000001.SZ', start_date='20260701', end_date='20260702')
+
+        old = df.set_index('date').loc['2026-07-01']
+        for name, expected in {'open': 5.0, 'high': 5.4,
+                               'low': 4.9, 'close': 5.25}.items():
+            self.assertAlmostEqual(old[name], expected)
+        self.assertEqual(old['volume'], 100000.0)
+        self.assertEqual(old['amount'], 1050000.0)
+        self.assertAlmostEqual(df.set_index('date').loc['2026-07-02', 'close'], 10.8)
+        mock_pro.adj_factor.assert_called_once_with(
+            ts_code='000001.SZ', start_date='20260701', end_date='20260702')
+
+    def test_download_history_adjustment_failure_keeps_raw_data(self):
+        """复权权限不足时仍返回有序原价，不把历史请求标为失败。"""
+        mock_pro = self._make_mock_pro()
+        mock_pro.adj_factor.side_effect = PermissionError("adj_factor unavailable")
+        self._mock_tushare_pro(mock_pro)
+
+        df = self.dm._download_history_tushare(
+            '000001.SZ', start_date='20260701', end_date='20260702')
+
+        self.assertEqual(df['close'].tolist(), [10.5, 10.8])
+        self.assertEqual(self.dm._ts_consecutive_failures, 0)
+
     def test_download_history_date_format(self):
         """验证日期格式为 YYYY-MM-DD"""
         mock_pro = self._make_mock_pro()

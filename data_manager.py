@@ -1938,10 +1938,46 @@ class DataManager:
                 self._record_market_health("Tushare", "history", stock_code, True, latency_ms, reason="no_new_data")
                 return None
 
+            # 强制按日期升序排列，避免后续滚动均线(iloc[-1])误用降序最旧端数据
+            df = df.sort_values('date').reset_index(drop=True)
+
             # 确保数值列类型正确
             for col in ['open', 'high', 'low', 'close', 'volume', 'amount']:
                 if col in df.columns:
                     df[col] = pd.to_numeric(df[col], errors='coerce')
+
+            # 个股前复权对齐 (防止除权除息造成 MA8/MA20 跳空假跌破)
+            if not is_index and not self._is_tushare_fund_code(ts_code) and hasattr(pro, 'adj_factor'):
+                try:
+                    adj_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                    adj_fut = adj_exec.submit(
+                        pro.adj_factor,
+                        ts_code=ts_code,
+                        start_date=ts_start,
+                        end_date=ts_end,
+                    )
+                    adj_exec.shutdown(wait=False)
+                    adj_df = adj_fut.result(timeout=getattr(config, 'TUSHARE_API_TIMEOUT', 10))
+                    if adj_df is not None and not adj_df.empty and 'adj_factor' in adj_df.columns:
+                        adj_work = adj_df.rename(columns={'trade_date': 'date'}).copy()
+                        adj_work['date'] = adj_work['date'].astype(str).str.strip()
+                        adj_work = self._normalize_history_dates(adj_work, stock_code, source='Tushare-adj')
+                        adj_work['adj_factor'] = pd.to_numeric(adj_work['adj_factor'], errors='coerce')
+                        adj_work = adj_work.dropna(subset=['date', 'adj_factor']).drop_duplicates('date', keep='last')
+                        if not adj_work.empty:
+                            merged = df.merge(adj_work[['date', 'adj_factor']], on='date', how='left')
+                            merged['adj_factor'] = merged['adj_factor'].ffill().bfill()
+                            valid_adj = merged['adj_factor'].notna() & (merged['adj_factor'] > 0)
+                            if valid_adj.all():
+                                latest_factor = float(merged['adj_factor'].iloc[-1])
+                                if latest_factor > 0:
+                                    qfq_ratio = merged['adj_factor'] / latest_factor
+                                    for pcol in ('open', 'high', 'low', 'close'):
+                                        if pcol in merged.columns:
+                                            merged[pcol] = merged[pcol] * qfq_ratio
+                                    df = merged.drop(columns=['adj_factor'])
+                except Exception as adj_exc:
+                    logger.debug(f"Tushare {stock_code} 前复权因子应用失败(保留原价): {adj_exc}")
 
             df['stock_code'] = stock_code
 

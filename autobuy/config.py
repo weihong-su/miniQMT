@@ -124,11 +124,17 @@ class AutoBuyConfig:
     latest_n_dates: int = 2
 
     # [filter]
+    # 大盘门禁最少 MA5 向上指数个数 (1=原版任一指数, 2=推荐至少两个)
+    min_index_ma5_up_count: int = 1
     enable_turnover_rate: bool = True
     min_turnover_rate: float = 0.05
+    # 换手率上限 (0 = 不限制; OptA2 推荐 0.15 剔除天量派发妖股)
+    max_turnover_rate: float = 0.0
     volume_unit_multiplier: float = 100.0
     enable_volume_ratio: bool = False
     min_volume_ratio: float = 2.0
+    # 当日累计量比上限 (0 = 不限制; OptA2 推荐 1.50 避开冲高爆量派发)
+    max_today_volume_ratio: float = 0.0
     # 近 N 个已收盘交易日的收盘量比须全部 >= 阈值。
     # 与 enable_volume_ratio 的区别: 后者用盘中累计量(分子分母时间跨度不对等，
     # 盘中早段必然偏低)；本条用已收盘完整交易日，口径对等且盘中不漂移。
@@ -138,13 +144,23 @@ class AutoBuyConfig:
     volume_ratio_baseline_days: int = 5
     enable_pct_change: bool = False
     min_pct_change: float = 0.05
+    # 当日涨幅上限 (0 = 不限制; OptA2 推荐 0.055 防日内追高)
+    max_pct_change: float = 0.0
+    # 最大上影线占比 (0 = 不限制; OptA2 推荐 0.40 过滤射击之星)
+    max_upper_shadow_ratio: float = 0.0
     enable_ma8_uptrend: bool = True
+    # 要求 MA8 > MA20 确认短中期多头排列
+    require_ma8_gt_ma20: bool = False
     enable_price_below_ma8_ratio: bool = True
     max_price_to_ma8_ratio: float = 1.07
     # 买入点须落在 MA20 的 [min, max] 偏离区间内(-0.03 = MA20 下方 3%)
     enable_ma20_range: bool = True
     min_price_to_ma20_deviation: float = -0.03
     max_price_to_ma20_deviation: float = 0.05
+    # 前 20 个交易日累计涨幅上限 (0 = 不限制; OptA2 推荐 0.25 拒绝高位接盘)
+    max_20d_return: float = 0.0
+    # 是否把当日实时现价拼入最后一根虚拟K线再计算 MA8/MA20
+    use_intraday_ma: bool = False
     skip_limit_up: bool = True
     # 跳过 ST/*ST/退市整理股: 退市风险 + 跌停幅度受限(创业板ST为20%)，
     # 跌停板上止损常常无法成交，实际亏损会远超 STOP_LOSS_RATIO
@@ -154,6 +170,10 @@ class AutoBuyConfig:
     dedup_by_position: bool = True
     dedup_window_days: int = 1
     max_buys_per_run: int = 1
+    # 候选排序策略: random (原版惰性洗牌随机) | score (按回测因果评分排序取 Top-N)
+    selection_mode: str = "random"
+    # score 模式下最多评估的候选股数上限
+    score_scan_limit: int = 50
     # 模拟运行: 除不发真实买入请求外，候选池/门禁/防重/条件检查/落库全部照常执行
     simulation_mode: bool = False
 
@@ -199,6 +219,24 @@ class AutoBuyConfig:
             raise ValueError(
                 f"[filter] volume_ratio_baseline_days 必须 >= 1: {self.volume_ratio_baseline_days}"
             )
+        if self.min_index_ma5_up_count < 1:
+            raise ValueError(
+                f"[filter] min_index_ma5_up_count 必须 >= 1: {self.min_index_ma5_up_count}"
+            )
+        if self.max_turnover_rate > 0 and self.enable_turnover_rate and self.max_turnover_rate < self.min_turnover_rate:
+            raise ValueError(
+                f"[filter] max_turnover_rate({self.max_turnover_rate}) < min_turnover_rate({self.min_turnover_rate})"
+            )
+        if self.max_pct_change > 0 and self.enable_pct_change and self.max_pct_change < self.min_pct_change:
+            raise ValueError(
+                f"[filter] max_pct_change({self.max_pct_change}) < min_pct_change({self.min_pct_change})"
+            )
+        if self.selection_mode not in ("random", "score"):
+            raise ValueError(
+                f"[risk] selection_mode 非法: {self.selection_mode!r} (应为 random/score)"
+            )
+        if self.score_scan_limit < 1:
+            raise ValueError(f"[risk] score_scan_limit 必须 >= 1: {self.score_scan_limit}")
 
 
 def _parse_daily_times(raw: str) -> list:
@@ -289,11 +327,14 @@ def load_config(cfg_path: str = DEFAULT_CFG_PATH) -> AutoBuyConfig:
     cfg.latest_n_dates = gi("pool", "latest_n_dates", gi("pool", "lookback_days", cfg.latest_n_dates))
 
     # [filter]
+    cfg.min_index_ma5_up_count = gi("filter", "min_index_ma5_up_count", cfg.min_index_ma5_up_count)
     cfg.enable_turnover_rate = gb("filter", "enable_turnover_rate", cfg.enable_turnover_rate)
     cfg.min_turnover_rate = gf("filter", "min_turnover_rate", cfg.min_turnover_rate)
+    cfg.max_turnover_rate = gf("filter", "max_turnover_rate", cfg.max_turnover_rate)
     cfg.volume_unit_multiplier = gf("filter", "volume_unit_multiplier", cfg.volume_unit_multiplier)
     cfg.enable_volume_ratio = gb("filter", "enable_volume_ratio", cfg.enable_volume_ratio)
     cfg.min_volume_ratio = gf("filter", "min_volume_ratio", cfg.min_volume_ratio)
+    cfg.max_today_volume_ratio = gf("filter", "max_today_volume_ratio", cfg.max_today_volume_ratio)
     cfg.enable_recent_volume_ratio = gb(
         "filter", "enable_recent_volume_ratio", cfg.enable_recent_volume_ratio
     )
@@ -308,7 +349,10 @@ def load_config(cfg_path: str = DEFAULT_CFG_PATH) -> AutoBuyConfig:
     )
     cfg.enable_pct_change = gb("filter", "enable_pct_change", cfg.enable_pct_change)
     cfg.min_pct_change = gf("filter", "min_pct_change", cfg.min_pct_change)
+    cfg.max_pct_change = gf("filter", "max_pct_change", cfg.max_pct_change)
+    cfg.max_upper_shadow_ratio = gf("filter", "max_upper_shadow_ratio", cfg.max_upper_shadow_ratio)
     cfg.enable_ma8_uptrend = gb("filter", "enable_ma8_uptrend", cfg.enable_ma8_uptrend)
+    cfg.require_ma8_gt_ma20 = gb("filter", "require_ma8_gt_ma20", cfg.require_ma8_gt_ma20)
     cfg.enable_price_below_ma8_ratio = gb("filter", "enable_price_below_ma8_ratio", cfg.enable_price_below_ma8_ratio)
     cfg.max_price_to_ma8_ratio = gf("filter", "max_price_to_ma8_ratio", cfg.max_price_to_ma8_ratio)
     cfg.enable_ma20_range = gb("filter", "enable_ma20_range", cfg.enable_ma20_range)
@@ -318,6 +362,8 @@ def load_config(cfg_path: str = DEFAULT_CFG_PATH) -> AutoBuyConfig:
     cfg.max_price_to_ma20_deviation = gf(
         "filter", "max_price_to_ma20_deviation", cfg.max_price_to_ma20_deviation
     )
+    cfg.max_20d_return = gf("filter", "max_20d_return", cfg.max_20d_return)
+    cfg.use_intraday_ma = gb("filter", "use_intraday_ma", cfg.use_intraday_ma)
     cfg.skip_limit_up = gb("filter", "skip_limit_up", cfg.skip_limit_up)
     cfg.skip_st = gb("filter", "skip_st", cfg.skip_st)
 
@@ -325,6 +371,8 @@ def load_config(cfg_path: str = DEFAULT_CFG_PATH) -> AutoBuyConfig:
     cfg.dedup_by_position = gb("risk", "dedup_by_position", cfg.dedup_by_position)
     cfg.dedup_window_days = gi("risk", "dedup_window_days", cfg.dedup_window_days)
     cfg.max_buys_per_run = gi("risk", "max_buys_per_run", cfg.max_buys_per_run)
+    cfg.selection_mode = g("risk", "selection_mode", cfg.selection_mode).strip().lower()
+    cfg.score_scan_limit = gi("risk", "score_scan_limit", cfg.score_scan_limit)
     cfg.simulation_mode = gb("risk", "simulation_mode", cfg.simulation_mode)
 
     # [schedule]
