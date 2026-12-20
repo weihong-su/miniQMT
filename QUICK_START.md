@@ -111,6 +111,8 @@ python -m autobuy.app --strategy candidate_pool --once --simulate
 
 常驻服务会定时补齐缓存、记录心跳，并在非交易时段维护自有库。需要自动恢复时，在尾盘页选择 [8] 注册当前 Windows 用户的恢复任务；[5] 人工停止后不会重新拉起，[9] 仅移除恢复任务。Windows 和 QMT 登录条件仍需满足。详见[自动买入说明](docs/site/miniqmt/autobuy.md#unattended-runtime)。
 
+升级含本次门禁补丁的版本时，缠论默认 `miniqmt_ma5`；旧 `SECTOR_AUTOBUY_CHAN_MARKET_GATE=off` 会被校验拒绝。通过尾盘参数页 [k] 改为支持模式，按原账号正常重启服务，先模拟验证；旧恢复快照也需由正常启动更新。见[门禁升级](docs/site/miniqmt/autobuy.md#chan-gate-upgrade)。
+
 ### 通过 HTTP 网关接入文件 IPC
 
 在服务管理页使用 [x] 预览账号 backend=ipc 与 ipc_root，停止相关服务并核对未知请求后应用。[p] → [7] 选择 HTTP 网关，主程序不同时开启本机 IPC/RPC。

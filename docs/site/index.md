@@ -4,7 +4,7 @@
 
 当前发布版本：**v3.9.9（2026-12-12）**。本版增加 XtQuantManager 文件 IPC 后端、持久防重、HTTP 回报及控制台配置/诊断/回执入口，详见[变更日志](changelog.md)和[网关 IPC 指南](xqm/guides/file-ipc.md)。
 
-主分支更新（2026-12-20，Unreleased）：候选池默认 OptA2 评分选股，尾盘支持缠论独立门禁、最低评分和联合策略过滤；40 组、4794 次软件回归全部通过。配置与边界见[自动买入](miniqmt/autobuy.md)。
+主分支更新（2026-12-21，Unreleased）：候选池默认 OptA2 评分选股，尾盘缠论默认 MA5 门禁并拒绝 off 配置，保留最低评分和联合策略过滤；40 组、4797 次软件回归全部通过。配置与边界见[自动买入](miniqmt/autobuy.md)。
 
 <div class="grid cards" markdown>
 

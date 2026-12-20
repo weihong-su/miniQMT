@@ -1847,7 +1847,7 @@ def cmd_autobuy_config(_args):
         ("h", "SECTOR_AUTOBUY_STRATEGY_MODE", "尾盘选股方式", "ma20_pullback=板块共振 / chan_f6b=缠论 / both=联合"),
         ("i", "SECTOR_AUTOBUY_CHAN_STRENGTH", "缠论强底分型反弹", "比例，例如 0.06"),
         ("j", "SECTOR_AUTOBUY_CHAN_BARS", "缠论历史根数", "120~800"),
-        ("k", "SECTOR_AUTOBUY_CHAN_MARKET_GATE", "缠论大盘门禁", "off / miniqmt_ma5 / allA_ma34 / both"),
+        ("k", "SECTOR_AUTOBUY_CHAN_MARKET_GATE", "缠论大盘门禁", "miniqmt_ma5 / allA_ma34 / both"),
         ("l", "SECTOR_AUTOBUY_MIN_SCORE", "最低入选评分", "0~100，默认 50，0=不限制"),
         ("m", "SECTOR_AUTOBUY_JOINT_GATE_POLICY", "联合模式门禁策略", "independent=独立门禁 / all=同时满足"),
     ]

@@ -66,8 +66,8 @@ class AppConfig:
             raise ValueError("尾盘股票范围配置无效")
         if self.selection.market_gate_mode not in ("off", "miniqmt_ma5", "allA_ma34", "both"):
             raise ValueError("尾盘大盘门禁模式配置无效")
-        if self.chan_f6b.market_gate_mode not in ("off", "miniqmt_ma5", "allA_ma34", "both"):
-            raise ValueError("缠论大盘门禁模式配置无效")
+        if self.chan_f6b.market_gate_mode not in ("miniqmt_ma5", "allA_ma34", "both"):
+            raise ValueError("缠论大盘门禁模式必须为 miniqmt_ma5 / allA_ma34 / both")
         if self.selection.joint_gate_policy not in ("independent", "all"):
             raise ValueError("联合门禁策略必须为 independent 或 all")
         if (not math.isfinite(self.selection.min_total_score) or

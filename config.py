@@ -205,7 +205,7 @@ SECTOR_AUTOBUY_CONFIG = {
         "min_strong_fx_ratio": 0.06, "require_confirm_yang": True,
         "max_bi_klc_gap": 4, "max_seg_klc_gap": 30, "bi_strict": True,
         "divergence_rate": 0.9, "min_zs_cnt": 1, "zs_combine": True, "macd_algo": "peak",
-        "combined_bonus": 10.0, "market_gate_mode": "off",
+        "combined_bonus": 10.0, "market_gate_mode": "miniqmt_ma5",
     },
     "selection": {
         "top_n": 3, "stock_pool_scope": "resonance_first", "max_per_sector": 1,

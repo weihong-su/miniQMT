@@ -342,11 +342,11 @@ class ChanScanner:
         self.provider.deadline = started + self.cfg.scan.timeout_seconds
         benchmarks = self.provider.fetch_benchmarks()
         day = now.strftime("%Y-%m-%d")
-        chan_gate_mode = getattr(self.cfg.chan_f6b, "market_gate_mode", "off")
+        chan_gate_mode = getattr(self.cfg.chan_f6b, "market_gate_mode", "miniqmt_ma5")
         gate = evaluate_market_gate(
             benchmarks,
             mode=chan_gate_mode,
-            enabled=bool(self.cfg.selection.enable_market_gate and chan_gate_mode != "off"),
+            enabled=bool(self.cfg.selection.enable_market_gate),
             expected_trade_date=day if is_live_intraday else None,
         )
         if not gate.latest_trade_date or (is_live_intraday and gate.latest_trade_date != day):

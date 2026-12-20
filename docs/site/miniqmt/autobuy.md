@@ -88,19 +88,29 @@ miniqmt.bat autobuy-stop
 | --- | --- | --- |
 | `scan.strategy_mode` | `SECTOR_AUTOBUY_STRATEGY_MODE` | `ma20_pullback` |
 | `selection.market_gate_mode` | `SECTOR_AUTOBUY_MARKET_GATE` | `allA_ma34` |
-| `chan_f6b.market_gate_mode` | `SECTOR_AUTOBUY_CHAN_MARKET_GATE` | `off` |
+| `chan_f6b.market_gate_mode` | `SECTOR_AUTOBUY_CHAN_MARKET_GATE` | `miniqmt_ma5`，不支持 `off` |
 | `selection.joint_gate_policy` | `SECTOR_AUTOBUY_JOINT_GATE_POLICY` | `independent` |
 | `selection.min_total_score` | `SECTOR_AUTOBUY_MIN_SCORE` | `50`；0～100，0 关闭评分下限 |
 | `autobuy.max_total_positions` | `SECTOR_AUTOBUY_MAX_POSITIONS` | `5`；计入持仓与在途买入，0 不另设该上限 |
 | `scan.allow_star` | `SECTOR_AUTOBUY_ALLOW_STAR` | `false`，默认不扫描科创板 |
 
-门禁模式支持 `off`、`miniqmt_ma5`、`allA_ma34`、`both`。尾盘 `miniqmt_ma5` 要求任一指数 MA5 向上；`allA_ma34` 要求全 A MA34 向上且价格不低于 MA34 的 98%（比例见 `SECTOR_AUTOBUY_ALLA_MA34_MIN_RATIO`）；门禁 `both` 要求两者同时成立。它与“选股方式为 `both`”是不同配置项。
+板块共振门禁支持 `off`、`miniqmt_ma5`、`allA_ma34`、`both`；缠论仅支持后三种，默认 `miniqmt_ma5`，校验会拒绝 `off`。`miniqmt_ma5` 要求 `000001` / `399001` / `399005` 至少一个指数 MA5 向上；`allA_ma34` 要求全 A MA34 向上且价格不低于 MA34 的 98%（比例见 `SECTOR_AUTOBUY_ALLA_MA34_MIN_RATIO`）；门禁 `both` 要求两者同时成立。它与“选股方式为 `both`”是不同配置项。
 
 联合选股默认按 `independent` 处理：剔除未通过策略的候选，保留通过策略的候选；两路均未通过则本轮不买。设为 `all` 时，任一路趋势门禁未通过都会阻断整轮。任一路行情采集失败或两路数据日期不一致，均停止本轮联合结果。
 
-`off` 只关闭对应策略的趋势门禁；交易日历、时段、当日基准与个股行情、缓存及信号时效、账号/开关、持仓和未知委托保护继续生效。缠论一级共振要求行业触发回踩或同时出现线段与类一买点，单纯行业多头不再自动升级为一级。
+`selection.enable_market_gate` 总开关保留，默认 `true`，开启时按各自模式过滤。板块共振的 `off` 仅关闭该策略趋势判定，不能用作缠论门禁值；交易日历、时段、当日基准与个股行情、缓存及信号时效、账号/开关、持仓和未知委托保护继续生效。缠论一级共振要求行业触发回踩或同时出现线段与类一买点，单纯行业多头不再自动升级为一级。
 
 配置页路径为 **[2] → [w] → [1]**：[a] 板块共振门禁、[k] 缠论门禁、[l] 最低评分、[m] 联合门禁策略。保存后先停止，再正常启动自动买入父进程；恢复命令沿用已保存配置。
+
+<a id="chan-gate-upgrade"></a>
+
+### 升级已有的 off 配置
+
+1. 先通过控制台停止自动买入，保留任务和未知委托防重记录。
+2. 若已有 `SECTOR_AUTOBUY_CHAN_MARKET_GATE=off`，在 **[2] → [w] → [1] → [k]** 改为 `miniqmt_ma5`、`allA_ma34` 或 `both`。也可修改已有 `.env`；若同名用户/系统环境变量存在，需同步改为合法值，因为环境变量优先。
+3. 按原账号与选股方式正常启动，先模拟验证。旧恢复配置若保存 `off` 会被拒绝；只改 `.env` 后直接执行 `--resume-profile` 仍使用旧快照，需正常启动以重新保存配置。无需删除执行记录或防重库。
+
+补丁不会自动改写你的 `.env`，也不会自动切换实盘。网页刷新和行情子进程重建都不能替代自动买入父进程重启。
 
 ### 尾盘环境预设
 
@@ -352,7 +362,7 @@ python -m autobuy.app --strategy sector_pullback --selection chan_f6b --once --s
 
 缠论复用现有尾盘时点、选股数量、行业分散、持仓/委托与资金限制、大盘门禁及自动操作总开关。
 行情子进程不携带交易令牌；真实交易仍由自动买入主进程调用现有服务端校验入口。
-缠论趋势门禁由 `SECTOR_AUTOBUY_CHAN_MARKET_GATE` 独立控制，默认 `off`；是否提交委托仍由模拟模式与服务端交易开关共同决定。
+缠论趋势门禁由 `SECTOR_AUTOBUY_CHAN_MARKET_GATE` 独立控制，默认 `miniqmt_ma5`，不接受 `off`；门禁未通过时不提交缠论候选。是否提交委托仍由模拟模式与服务端交易开关共同决定。
 
 联合模式的两套扫描及两份缓存预热并行执行，共用原任务截止时间；任何一路采集失败或数据日期不一致都会使本轮失败。趋势门禁按 `joint_gate_policy` 处理：默认 `independent` 只剔除未通过策略的候选，`all` 要求两路均通过。120 秒信号有效期和 20 秒提交预留继续生效，子进程扫描时限不超过父任务预算。进度标明所属策略，联合预热汇总两路命中、补采、缺失及历史不足数量；已就绪时只记录缓存检查，不伪报重新预热。状态中的 `last_buy_result` / `last_buy_at` 单独保留最近选股结果和时间，后续预热完成不会覆盖它们。
 

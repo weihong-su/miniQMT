@@ -11,6 +11,7 @@ import pandas as pd
 import config
 from autobuy.sector.chan import ChanScanner, CombinedScanner
 from autobuy.sector.config import AppConfig
+from autobuy.sector.runner import SectorAutoBuy
 from autobuy.sector.scanner import evaluate_market_gate
 from autobuy.sector.selector import select_top_n_candidates
 from test.test_chan_autobuy import candidate, frame, report, settings
@@ -37,25 +38,26 @@ class TestSectorOptDefaultsAndConfig(unittest.TestCase):
         self.assertEqual(cfg.selection.min_total_score, 50.0)
         self.assertEqual(cfg.selection.market_gate_mode, "allA_ma34")
         self.assertEqual(cfg.selection.joint_gate_policy, "independent")
-        self.assertEqual(cfg.chan_f6b.market_gate_mode, "off")
+        self.assertEqual(cfg.chan_f6b.market_gate_mode, "miniqmt_ma5")
 
     def test_new_env_fields_override_and_validate(self):
         raw = config.get_sector_autobuy_config(
             {
                 "SECTOR_AUTOBUY_MARKET_GATE": "off",
-                "SECTOR_AUTOBUY_CHAN_MARKET_GATE": "miniqmt_ma5",
+                "SECTOR_AUTOBUY_CHAN_MARKET_GATE": "allA_ma34",
                 "SECTOR_AUTOBUY_MIN_SCORE": "55.5",
                 "SECTOR_AUTOBUY_JOINT_GATE_POLICY": "all",
             }
         )
         cfg = AppConfig(raw)
         self.assertEqual(cfg.selection.market_gate_mode, "off")
-        self.assertEqual(cfg.chan_f6b.market_gate_mode, "miniqmt_ma5")
+        self.assertEqual(cfg.chan_f6b.market_gate_mode, "allA_ma34")
         self.assertEqual(cfg.selection.min_total_score, 55.5)
         self.assertEqual(cfg.selection.joint_gate_policy, "all")
 
         for bad_key, bad_val in (
             ("SECTOR_AUTOBUY_CHAN_MARKET_GATE", "invalid_gate"),
+            ("SECTOR_AUTOBUY_CHAN_MARKET_GATE", "off"),
             ("SECTOR_AUTOBUY_MIN_SCORE", "-1"),
             ("SECTOR_AUTOBUY_MIN_SCORE", "105"),
             ("SECTOR_AUTOBUY_MIN_SCORE", "nan"),
@@ -66,6 +68,20 @@ class TestSectorOptDefaultsAndConfig(unittest.TestCase):
                 bad = config.get_sector_autobuy_config({bad_key: bad_val})
                 with self.assertRaises(ValueError):
                     AppConfig(bad)
+
+    def test_saved_off_gate_is_rejected_in_every_tail_mode(self):
+        """旧恢复配置中的 off 不得因选股方式不同而静默放行。"""
+        for mode in ("ma20_pullback", "chan_f6b", "both"):
+            with self.subTest(mode=mode):
+                saved = settings(mode)
+                saved["chan_f6b"]["market_gate_mode"] = "off"
+                with self.assertRaisesRegex(ValueError, "缠论大盘门禁"):
+                    AppConfig(saved)
+        for gate in ("miniqmt_ma5", "allA_ma34", "both"):
+            with self.subTest(gate=gate):
+                saved = settings("chan_f6b")
+                saved["chan_f6b"]["market_gate_mode"] = gate
+                self.assertEqual(AppConfig(saved).chan_f6b.market_gate_mode, gate)
 
 
 class TestMarketGateOffAndMinScoreSelector(unittest.TestCase):
@@ -121,7 +137,7 @@ class TestMarketGateOffAndMinScoreSelector(unittest.TestCase):
 
 
 class TestChanTierAndCombinedIndependentGate(unittest.TestCase):
-    def _chan_scanner(self, sector_df: pd.DataFrame, chan_gate_mode: str = "off", down_benchmarks: bool = True):
+    def _chan_scanner(self, sector_df: pd.DataFrame, chan_gate_mode: str = "miniqmt_ma5", down_benchmarks: bool = False):
         cfg_dict = settings("chan_f6b")
         cfg_dict["chan_f6b"]["market_gate_mode"] = chan_gate_mode
         cfg = AppConfig(cfg_dict)
@@ -158,7 +174,7 @@ class TestChanTierAndCombinedIndependentGate(unittest.TestCase):
                 "amount": np.full(80, 10000000.0),
             }
         )
-        scanner, now = self._chan_scanner(bull_df, chan_gate_mode="off", down_benchmarks=True)
+        scanner, now = self._chan_scanner(bull_df, chan_gate_mode="miniqmt_ma5", down_benchmarks=False)
         res = scanner.run_scan(now)
         self.assertTrue(res.market_gate.passed)
         self.assertEqual(len(res.stock_candidates), 1)
@@ -166,16 +182,56 @@ class TestChanTierAndCombinedIndependentGate(unittest.TestCase):
 
     def test_chan_triggered_sector_or_dual_signal_gets_tier1(self):
         pb_df = _make_pullback_df(80, peak_today=False)
-        scanner, now = self._chan_scanner(pb_df, chan_gate_mode="off", down_benchmarks=True)
+        scanner, now = self._chan_scanner(pb_df, chan_gate_mode="miniqmt_ma5", down_benchmarks=False)
         res = scanner.run_scan(now)
         self.assertEqual(len(res.stock_candidates), 1)
         self.assertEqual(res.stock_candidates[0].resonance_tier, 1)
 
-    def test_chan_stale_benchmark_still_aborts_even_with_gate_off(self):
+    def test_chan_stale_benchmark_still_aborts_even_with_default_gate(self):
         bull_df = _make_pullback_df(80, peak_today=False)
-        scanner, now = self._chan_scanner(bull_df, chan_gate_mode="off", down_benchmarks=True)
+        scanner, now = self._chan_scanner(bull_df, chan_gate_mode="miniqmt_ma5", down_benchmarks=False)
         with self.assertRaises(RuntimeError):
             scanner.run_scan(now + pd.Timedelta(days=1))
+
+    def test_chan_scanner_and_runner_block_when_market_gate_fails(self):
+        pb_df = _make_pullback_df(80, peak_today=False)
+        scanner, now = self._chan_scanner(pb_df, chan_gate_mode="miniqmt_ma5", down_benchmarks=True)
+        res = scanner.run_scan(now)
+        self.assertFalse(res.market_gate.passed)
+        self.assertGreater(len(res.stock_candidates), 0)
+        scanner.cfg.autobuy.simulation_mode = False
+
+        import tempfile
+        from autobuy.config import AutoBuyConfig
+        from autobuy.store import AutoBuyStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AutoBuyStore(os.path.join(tmp, "autobuy.db"))
+            try:
+                client = Mock()
+                client.get_sector_state.return_value = {
+                    "account": "test_acc",
+                    "held": set(),
+                    "pending": set(),
+                    "settings": {"isMonitoring": True, "allowBuy": True, "simulationMode": False},
+                }
+                runner = SectorAutoBuy(
+                    AutoBuyConfig(),
+                    store,
+                    client,
+                    cfg=scanner.cfg,
+                    scanner=scanner,
+                    clock=lambda: now,
+                )
+                with patch("autobuy.sector.runner.trade_calendar.is_trading_day", return_value=True), \
+                     patch.dict(os.environ, {"QMT_ACCOUNT_ID": ""}):
+                    summary = runner.run("test-gate-block")
+            finally:
+                store.close()
+        self.assertEqual(summary["status"], "market_gate_blocked")
+        self.assertFalse(summary["simulation_mode"])
+        self.assertEqual(summary["bought"], [])
+        client.buy_sector.assert_not_called()
 
     def test_combined_independent_gate_strips_blocked_and_keeps_passing(self):
         cfg = AppConfig(settings("both"))
@@ -215,13 +271,13 @@ class TestChanTierAndCombinedIndependentGate(unittest.TestCase):
         self.assertEqual(merged_ov.stock_candidates[0].resonance_tier, 1)
 
 
-    def test_gate_off_still_rejects_missing_benchmarks(self):
+    def test_default_gate_still_rejects_missing_benchmarks(self):
         scanner, now = self._chan_scanner(_make_pullback_df(80, peak_today=False))
         scanner.provider.fetch_benchmarks.return_value = {}
         with self.assertRaises(RuntimeError):
             scanner.run_scan(now)
 
-    def test_gate_off_still_excludes_stale_stock_bars(self):
+    def test_default_gate_still_excludes_stale_stock_bars(self):
         scanner, now = self._chan_scanner(_make_pullback_df(80, peak_today=False))
         frames, stats = scanner.provider.fetch_stocks_daily_fast.return_value
         stale = frames["000001"].copy()
@@ -243,18 +299,33 @@ class TestLauncherNewFields(unittest.TestCase):
     def test_launcher_saves_and_validates_v13_fields(self):
         launcher = launcher_tests.launcher
 
-        launcher._save_sector_config("SECTOR_AUTOBUY_CHAN_MARKET_GATE", "off")
+        launcher._save_sector_config("SECTOR_AUTOBUY_CHAN_MARKET_GATE", "allA_ma34")
         launcher._save_sector_config("SECTOR_AUTOBUY_MIN_SCORE", "52")
         launcher._save_sector_config("SECTOR_AUTOBUY_JOINT_GATE_POLICY", "independent")
         cfg = launcher._sector_config()
-        self.assertEqual(cfg.chan_f6b.market_gate_mode, "off")
+        self.assertEqual(cfg.chan_f6b.market_gate_mode, "allA_ma34")
         self.assertEqual(cfg.selection.min_total_score, 52.0)
         self.assertEqual(cfg.selection.joint_gate_policy, "independent")
 
         with self.assertRaises(ValueError):
+            launcher._save_sector_config("SECTOR_AUTOBUY_CHAN_MARKET_GATE", "off")
+        with self.assertRaises(ValueError):
             launcher._save_sector_config("SECTOR_AUTOBUY_MIN_SCORE", "150")
         with self.assertRaises(ValueError):
             launcher._save_sector_config("SECTOR_AUTOBUY_JOINT_GATE_POLICY", "invalid")
+
+    def test_rejected_off_keeps_environment_and_file_unchanged(self):
+        """无效门禁输入不能改写已验证的配置。"""
+        launcher = launcher_tests.launcher
+        launcher._save_sector_config("SECTOR_AUTOBUY_CHAN_MARKET_GATE", "miniqmt_ma5")
+        before = self.harness.env_path.read_bytes()
+        before_gate = os.environ.get("SECTOR_AUTOBUY_CHAN_MARKET_GATE")
+
+        with self.assertRaisesRegex(ValueError, "缠论大盘门禁"):
+            launcher._save_sector_config("SECTOR_AUTOBUY_CHAN_MARKET_GATE", "off")
+
+        self.assertEqual(self.harness.env_path.read_bytes(), before)
+        self.assertEqual(os.environ.get("SECTOR_AUTOBUY_CHAN_MARKET_GATE"), before_gate)
 
 
 if __name__ == "__main__":

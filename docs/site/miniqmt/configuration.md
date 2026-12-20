@@ -617,7 +617,7 @@ miniQMT 内部统一使用 `000001.SZ` / `600036.SH` / `920118.BJ` 格式。用�
 | `SECTOR_AUTOBUY_TIME` / `SECTOR_AUTOBUY_WINDOW_MINUTES` | `14:30` / `15` | 尾盘时点与窗口 |
 | `SECTOR_AUTOBUY_TOP_N` / `SECTOR_AUTOBUY_MAX_PER_SECTOR` | `3` / `1` | 每轮数量与行业上限 |
 | `SECTOR_AUTOBUY_MARKET_GATE` | `allA_ma34` | 板块共振门禁：`off` / `miniqmt_ma5` / `allA_ma34` / `both` |
-| `SECTOR_AUTOBUY_CHAN_MARKET_GATE` | `off` | 缠论独立趋势门禁 |
+| `SECTOR_AUTOBUY_CHAN_MARKET_GATE` | `miniqmt_ma5` | 缠论独立门禁，仅接受 `miniqmt_ma5` / `allA_ma34` / `both` |
 | `SECTOR_AUTOBUY_JOINT_GATE_POLICY` | `independent` | 联合候选按子策略门禁过滤；`all` 要求两路通过 |
 | `SECTOR_AUTOBUY_MIN_SCORE` | `50` | 最低评分，0～100；0 关闭下限 |
 | `SECTOR_AUTOBUY_MAX_POSITIONS` | `5` | 持仓与在途买入代码并集上限；0 不另设上限 |
@@ -641,9 +641,11 @@ miniQMT 内部统一使用 `000001.SZ` / `600036.SH` / `920118.BJ` 格式。用�
 | `AUTOBUY_BACKUP_KEEP` / `AUTOBUY_RUN_RETENTION_DAYS` | `7` / `180` | 自有库维护备份份数及完成摘要保留天数 |
 | `AUTOBUY_ATOMIC_RETRY_SECONDS` | `(0.02,0.05,0.1,0.2)` | Windows 原子替换短暂占用退避 |
 
-趋势门禁 `off` 保留交易日历、当日行情、信号时效及未知委托保护；联合任一路采集失败或日期不一致仍使本轮失败。`both` 可分别表示选股方式或门禁模式，请按对应键区分。详细规则及三份环境预设见[独立门禁说明](autobuy.md#sector-gates)。
+`off` 仅适用于板块共振门禁，缠论配置使用该值会校验失败；总门禁开关 `selection.enable_market_gate` 默认开启。原交易日历、当日行情、信号时效和未知委托保护保留；联合任一路采集失败或日期不一致仍使本轮失败。`both` 可分别表示选股方式或门禁模式，请按对应键区分。详细规则及三份环境预设见[独立门禁说明](autobuy.md#sector-gates)。
 
 预热预算和调度代码更新需重启 autobuy 父进程，刷新网页或只启动新行情子进程不能加载父进程修改。仅显式读取环境变量的选项支持 `.env` 覆盖，`AUTOBUY_PREWARM_TIMEOUT_SECONDS` 在根 `config.py` 中设置。
+
+旧 `.env`、用户/系统环境变量及恢复快照中的缠论 `off` 必须迁移到支持的模式，再正常启动保存新配置；不能仅修改 `.env` 后恢复旧快照。操作见[升级已有门禁配置](autobuy.md#chan-gate-upgrade)。
 
 恢复使用保存的业务配置，Token 从当前配置读取；修改筛选参数后应人工停止并重启。常驻交易仍严格检查真实时段；不能用模拟/调试开关强行触发盘外自动买入。完整字段及操作见[自动买入模块](autobuy.md)。
 
@@ -697,7 +699,7 @@ miniQMT 内部统一使用 `000001.SZ` / `600036.SH` / `920118.BJ` 格式。用�
 | SECTOR_AUTOBUY_STRATEGY_MODE | ma20_pullback | ma20_pullback / chan_f6b / both |
 | SECTOR_AUTOBUY_CHAN_STRENGTH | 0.06 | 缠论底分型反弹比例，须为 0~1 的有限数值 |
 | SECTOR_AUTOBUY_CHAN_BARS | 800 | 缠论前复权历史根数，120~800 |
-| SECTOR_AUTOBUY_CHAN_MARKET_GATE | off | 缠论独立趋势门禁，支持 off / miniqmt_ma5 / allA_ma34 / both |
+| SECTOR_AUTOBUY_CHAN_MARKET_GATE | miniqmt_ma5 | 缠论独立门禁，仅支持 miniqmt_ma5 / allA_ma34 / both，拒绝 off |
 
 其他算法参数集中在根 config.py 的 SECTOR_AUTOBUY_CONFIG.chan_f6b，含行业白名单、买点种类、笔/线段间隔及联合加分。
 两种算法使用独立缓存，联合模式要求两者就绪。设置后通过尾盘控制页先预热、模拟验证，再按原交易条件运行。
