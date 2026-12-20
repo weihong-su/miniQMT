@@ -153,20 +153,23 @@ class TestAutoBuyConfig(unittest.TestCase):
             load_config(path)
 
     def test_shipped_cfg_is_loadable(self):
-        """仓库内实际部署的 cfg 必须能被解析(防注释/拼写错误)。"""
+        """仓库内实际部署的 cfg 应加载 OptA2 默认选项。"""
         from autobuy.config import DEFAULT_CFG_PATH
         cfg = load_config(DEFAULT_CFG_PATH)
         self.assertTrue(cfg.enable_ma20_range)
-        self.assertAlmostEqual(cfg.min_price_to_ma20_deviation, -0.03)
+        self.assertAlmostEqual(cfg.min_price_to_ma20_deviation, 0.01)
         self.assertAlmostEqual(cfg.max_price_to_ma20_deviation, 0.05)
         self.assertFalse(cfg.simulation_mode, "仓库默认配置不应处于模拟模式")
         # 近N日收盘量比取代盘中累计量比
         self.assertTrue(cfg.enable_recent_volume_ratio)
         self.assertFalse(cfg.enable_volume_ratio)
-        self.assertEqual(cfg.recent_volume_ratio_days, 2)
+        self.assertEqual(cfg.recent_volume_ratio_days, 1)
         self.assertAlmostEqual(cfg.min_recent_volume_ratio, 1.2)
         self.assertEqual(cfg.volume_ratio_baseline_days, 5)
         self.assertTrue(cfg.skip_st, "仓库默认配置应启用 ST 过滤")
+        self.assertEqual(cfg.selection_mode, "score")
+        self.assertEqual(cfg.mode, "daily")
+        self.assertEqual(cfg.daily_times, [(14, 40)])
 
     def test_recent_volume_ratio_override(self):
         path = self._write_cfg(
