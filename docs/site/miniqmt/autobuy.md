@@ -1,6 +1,8 @@
 # 自动买入模块
 
-`miniqmt_autobuy` 是独立进程模块，负责从外部候选池中筛选标的并复用 miniQMT 的 Web 买入 API 下单。它不直接改主程序持仓状态；买入完成后，后续持仓同步、止盈止损和网格接管仍由主程序负责。
+`miniqmt_autobuy` 是独立进程模块，提供候选池、尾盘板块共振和缠论选股，复用目标账号 Flask 的 Web 买入 API。后续持仓同步、止盈止损和网格仍由主程序负责。
+
+本文按包含 2026-12-20 补丁的主分支说明：候选池默认采用 OptA2，交易日 14:40 评分选股；尾盘默认仍为 `ma20_pullback`，在 14:30 触发。缠论和联合模式按需选择，配置修改后需重启自动买入父进程。
 
 ---
 
@@ -11,7 +13,7 @@
   -> 最近 N 个交易日多表并集
   -> 大盘指数门禁
   -> 已持仓/历史买入防重
-  -> 洗牌后惰性条件检查
+  -> 条件检查与评分选股（默认）/随机惰性检查
   -> POST /api/actions/execute_buy
   -> data/autobuy.db 记录复盘
 ```
@@ -20,7 +22,7 @@
 
 - **独立进程**：通过 `python -m autobuy.app` 运行，由 `miniqmt.bat` 菜单管理。
 - **下单复用 Web API**：最终下单走目标账号 `web_server.py` 的 `/api/actions/execute_buy`，因此需要目标账号 Web 服务已启动。
-- **大候选池惰性求值**：候选可能上百只，模块先洗牌，再逐只检查，达到 `max_buys_per_run` 后停止，避免无意义拉取全量行情。
+- **限定扫描数的评分选股**：默认 `selection_mode=score`，洗牌后最多检查 `score_scan_limit=50` 只，在本轮通过者中按评分降序选取最多 `max_buys_per_run=1` 只，同分按代码排序。设为 `random` 可恢复命中即停的惰性模式。
 - **防重安全优先**：如果 `/api/positions` 持仓查询失败，本轮不下单，避免重复买入。
 
 ---
@@ -44,8 +46,10 @@ miniqmt.bat
 手动单次触发：
 
 ```bash
-python -m autobuy.app --once --simulate
+python -m autobuy.app --strategy candidate_pool --once --simulate
 ```
+
+`--once --simulate` 仍检查交易时段和交易日历，休市时会显示 `skipped_off_hours`，也仍需目标 Flask 接口可用并通过账号、自动操作和允许买入等预检。
 
 !!! warning "启动前检查"
     先启动目标账号主程序或 web1.0 Flask 服务。通过菜单 `[j]` / `[v]` 启动时，控制台会自动探测运行中账号的实际 Flask 端口并注入 `MINIQMT_AUTOBUY_BASE_URL`；直接运行模块时才需要确认 `[web].base_url`。`api_token` 留空时会回退到 `QMT_API_TOKEN` 环境变量或项目 `.env`。
@@ -74,6 +78,40 @@ miniqmt.bat sector-autobuy-prewarm
 miniqmt.bat autobuy-stop
 ```
 
+<a id="sector-gates"></a>
+
+## 尾盘独立门禁与最低评分
+
+参数位于根 `config.py` 的 `SECTOR_AUTOBUY_CONFIG`；控制台将支持的键保存到 `.env`。环境变量优先于 `.env`，再使用代码默认值。
+
+| 配置 | 环境变量 | 默认值 |
+| --- | --- | --- |
+| `scan.strategy_mode` | `SECTOR_AUTOBUY_STRATEGY_MODE` | `ma20_pullback` |
+| `selection.market_gate_mode` | `SECTOR_AUTOBUY_MARKET_GATE` | `allA_ma34` |
+| `chan_f6b.market_gate_mode` | `SECTOR_AUTOBUY_CHAN_MARKET_GATE` | `off` |
+| `selection.joint_gate_policy` | `SECTOR_AUTOBUY_JOINT_GATE_POLICY` | `independent` |
+| `selection.min_total_score` | `SECTOR_AUTOBUY_MIN_SCORE` | `50`；0～100，0 关闭评分下限 |
+| `autobuy.max_total_positions` | `SECTOR_AUTOBUY_MAX_POSITIONS` | `5`；计入持仓与在途买入，0 不另设该上限 |
+| `scan.allow_star` | `SECTOR_AUTOBUY_ALLOW_STAR` | `false`，默认不扫描科创板 |
+
+门禁模式支持 `off`、`miniqmt_ma5`、`allA_ma34`、`both`。尾盘 `miniqmt_ma5` 要求任一指数 MA5 向上；`allA_ma34` 要求全 A MA34 向上且价格不低于 MA34 的 98%（比例见 `SECTOR_AUTOBUY_ALLA_MA34_MIN_RATIO`）；门禁 `both` 要求两者同时成立。它与“选股方式为 `both`”是不同配置项。
+
+联合选股默认按 `independent` 处理：剔除未通过策略的候选，保留通过策略的候选；两路均未通过则本轮不买。设为 `all` 时，任一路趋势门禁未通过都会阻断整轮。任一路行情采集失败或两路数据日期不一致，均停止本轮联合结果。
+
+`off` 只关闭对应策略的趋势门禁；交易日历、时段、当日基准与个股行情、缓存及信号时效、账号/开关、持仓和未知委托保护继续生效。缠论一级共振要求行业触发回踩或同时出现线段与类一买点，单纯行业多头不再自动升级为一级。
+
+配置页路径为 **[2] → [w] → [1]**：[a] 板块共振门禁、[k] 缠论门禁、[l] 最低评分、[m] 联合门禁策略。保存后先停止，再正常启动自动买入父进程；恢复命令沿用已保存配置。
+
+### 尾盘环境预设
+
+| 文件 | 选股方式 |
+| --- | --- |
+| [env.sector_both_allweather.example](https://github.com/weihong-su/miniQMT/blob/main/presets/env.sector_both_allweather.example) | 联合模式，独立门禁 |
+| [env.sector_chan_conservative.example](https://github.com/weihong-su/miniQMT/blob/main/presets/env.sector_chan_conservative.example) | 缠论模式 |
+| [env.sector_pullback_strict.example](https://github.com/weihong-su/miniQMT/blob/main/presets/env.sector_pullback_strict.example) | 严格板块共振，仅主板 |
+
+只合并选定预设的键值到已有 `.env`，保留账号、Token 与其他配置，再预热、模拟验证并重启服务。预设不自动启用，也不会修改主程序止盈止损比例；附带回测收益未在本项目软件回归中复算。
+
 ## 配置文件
 
 配置文件位于 `autobuy/miniqmt_autobuy.cfg`，INI 格式，修改后需重启 autobuy 进程。
@@ -99,18 +137,24 @@ miniqmt.bat autobuy-stop
 
 ### 筛选条件
 
-| 条件 | 配置 |
-|------|------|
-| 大盘指数门禁 | 固定检查 `999999` / `399001` / `399005`，至少一个指数 MA5 向上才继续 |
-| 换手率 | `enable_turnover_rate` / `min_turnover_rate` / `volume_unit_multiplier` |
-| 近 N 日收盘量比 | `enable_recent_volume_ratio` / `recent_volume_ratio_days` / `min_recent_volume_ratio`，默认开启且要求每天都达标 |
-| 盘中累计量比 | `enable_volume_ratio` / `min_volume_ratio`，因盘中分子与全天分母口径不对等，默认关闭 |
-| 当日涨幅 | `enable_pct_change` / `min_pct_change`，默认关闭 |
-| MA8 方向 | `enable_ma8_uptrend` |
-| 现价相对 MA8 | `enable_price_below_ma8_ratio` / `max_price_to_ma8_ratio` |
-| MA20 偏离区间 | `enable_price_to_ma20_range` / `min_price_to_ma20_deviation` / `max_price_to_ma20_deviation`，默认 `[-3%, +5%]` |
-| 涨停/停牌 | `skip_limit_up` |
-| 风险股 | `skip_st`，按证券名称前缀过滤 ST、*ST 和退市整理股 |
+以下默认值来自 `autobuy/miniqmt_autobuy.cfg`（OptA2）。
+
+| 条件 | 默认部署配置 |
+| --- | --- |
+| 大盘门禁 | `min_index_ma5_up_count=2`，三个指数至少两个 MA5 向上 |
+| 换手率 | `min_turnover_rate=0.03`、`max_turnover_rate=0.15`；`volume_unit_multiplier=100` 按“手”转“股” |
+| 已收盘量比 | 最近 `recent_volume_ratio_days=1` 日量比至少 `1.2`，基准为之前 `5` 个完整交易日 |
+| 当日量比上限 | `max_today_volume_ratio=1.50`；旧的盘中量比下限 `enable_volume_ratio=false` |
+| 当日涨幅 | `enable_pct_change=true`，`min_pct_change=0.00`、`max_pct_change=0.055` |
+| 上影线占比 | `max_upper_shadow_ratio=0.40` |
+| 均线趋势 | MA8 向上，`require_ma8_gt_ma20=true` |
+| 现价相对 MA8 | `max_price_to_ma8_ratio=1.05` |
+| 现价相对 MA20 | `enable_ma20_range=true`，偏离度闭区间 `[+1%, +5%]` |
+| 前 20 日涨幅 | `max_20d_return=0.25` |
+| 盘中均线 | `use_intraday_ma=true`，实时价参与当日 MA8/MA20；已收盘量比仍使用历史完整日线 |
+| 涨停与风险股 | `skip_limit_up=true`、`skip_st=true` |
+
+历史行情按日期升序计算。Tushare 个股日线按最新复权因子进行前复权；因子不可用时保留原价，具体异常以日志为准。
 
 ### 风控与调度
 
@@ -118,9 +162,10 @@ miniqmt.bat autobuy-stop
 |------|------|
 | `dedup_by_position` | 已持仓则跳过 |
 | `dedup_window_days` | 最近 N 天买过则跳过；`0` = 当天，`-1` = 永久 |
-| `max_buys_per_run` | 每次触发最多买入数量 |
+| `max_buys_per_run` | 每次触发最多买入数量，默认 1 |
+| `selection_mode` / `score_scan_limit` | 默认 `score` / `50`；`random` 使用随机惰性检查 |
 | `simulation_mode` | 模拟运行；保留筛选、门禁、决策与状态记录，不发送真实买入请求 |
-| `mode` | `daily` / `interval` / `both` |
+| `mode` | `daily` / `interval` / `both`，部署默认 `daily` |
 | `daily_times` | 每日定点时间，逗号分隔（默认 `14:40`） |
 | `interval_minutes` | 固定间隔分钟数 |
 | `only_trade_time` | 仅真实交易时段触发，叠加 `config.is_market_hours()` 时段判定与交易日历节假日判定 |
@@ -138,6 +183,26 @@ A 股法定节假日（春节、国庆等连休 5~9 天）不能按“周一至�
 
 ---
 
+<a id="candidate-presets"></a>
+
+## 候选池配置模板与启用
+
+| 文件 | 用途 |
+| --- | --- |
+| [miniqmt_autobuy.cfg](https://github.com/weihong-su/miniQMT/blob/main/autobuy/miniqmt_autobuy.cfg) | 控制台默认读取，已合入 OptA2 |
+| [miniqmt_autobuy.opta2.cfg](https://github.com/weihong-su/miniQMT/blob/main/autobuy/miniqmt_autobuy.opta2.cfg) | 保留的 OptA2 示例 |
+| [miniqmt_autobuy.chan_aligned.cfg](https://github.com/weihong-su/miniQMT/blob/main/autobuy/miniqmt_autobuy.chan_aligned.cfg) | 外部缠论候选池适配，仍为 `candidate_pool`，日期窗口为 5 |
+
+先核对 `[web]` 的地址与凭据、`[pool]` 的数据库和表名，在交易时段模拟试跑：
+
+```powershell
+python -m autobuy.app --strategy candidate_pool --config autobuy/miniqmt_autobuy.opta2.cfg --once --simulate
+```
+
+省略 `--once` 可常驻模拟运行。`--config` 只选择本次启动的配置，控制台 [j]/[v] 仍读取默认 `miniqmt_autobuy.cfg`。要更换菜单默认值，应合并模板参数并保留真实连接信息后重启；缠论适配模板另需采用其 `[pool].latest_n_dates=5`。内置缠论扫描则选择 `--strategy chan_f6b`。
+
+候选池部署文件 `simulation_mode=false` 保留原值，试跑显式使用 `--simulate`。尾盘/缠论任务另由 `SECTOR_AUTOBUY_SIMULATION_MODE` 控制，默认 `true`。实际提交仍须通过目标 Flask 的账号、模式、自动操作及允许买入等校验。
+
 ## 复盘数据
 
 运行数据写入项目根目录：
@@ -152,7 +217,7 @@ A 股法定节假日（春节、国庆等连休 5~9 天）不能按“周一至�
 `data/autobuy.db` 主要包含：
 
 - `buy_history`：每次买入尝试、触发源、HTTP 状态、订单结果、金额。
-- `decision_log`：实际检查过的标的及条件明细。由于采用惰性求值，未检查的候选不会写入该表。
+- `decision_log`：实际检查标的的条件、评分及通过判定；评分模式受扫描上限限制，随机模式可能命中即停，均不代表完整候选池。
 
 ---
 
@@ -160,7 +225,7 @@ A 股法定节假日（春节、国庆等连休 5~9 天）不能按“周一至�
 
 1. 确认外部候选池 `chan.db` 路径、表名、列名正确。
 2. 启动目标账号主程序，确认 `GET /api/positions` 可访问。
-3. 运行 `python -m autobuy.app --once --simulate` 做单次安全验证。
+3. 运行 `python -m autobuy.app --strategy candidate_pool --once --simulate` 做单次安全验证。
 4. 查看 `logs/miniqmt_autobuy.log`，确认大盘门禁、候选数量、通过数量和下单结果。
 5. 查看 `data/autobuy.db`，复核 `buy_history` 与 `decision_log`。
 
@@ -242,7 +307,7 @@ miniqmt.bat autobuy-stop
 
 ## 缠论与联合尾盘选股 {#chan-autobuy}
 
-尾盘无人值守任务新增三种选股方式。默认仍为“尾盘板块共振”，候选池默认策略也保持原设置：
+尾盘默认选股仍为“尾盘板块共振” `ma20_pullback`；候选池默认配置已采用 OptA2。尾盘可选择：
 
 | 配置值 | 窗口、状态与日志名称 | 行为 |
 | --- | --- | --- |
@@ -251,7 +316,7 @@ miniqmt.bat autobuy-stop
 | both | 尾盘板块共振＋缠论（联合） | 两种算法合并候选，同股仅保留一条 |
 
 控制台进入 **[2] 服务管理 → [w] 尾盘选股与买入控制 → [1] 功能配置**：
-[h] 选择选股方式，[i] 设置缠论强底分型反弹比例，[j] 设置历史根数。
+[h] 选择选股方式，[i] 设置缠论强底分型反弹比例，[j] 设置历史根数；[k]、[l]、[m] 分别设置缠论门禁、最低评分、联合门禁策略。
 选择后先预热，再模拟启动。已有服务使用保存的运行配置，修改后需要停止并重新启动；无人值守恢复会保留原选股方式，不会随环境变动静默切换。
 
 ```dotenv
@@ -287,9 +352,9 @@ python -m autobuy.app --strategy sector_pullback --selection chan_f6b --once --s
 
 缠论复用现有尾盘时点、选股数量、行业分散、持仓/委托与资金限制、大盘门禁及自动操作总开关。
 行情子进程不携带交易令牌；真实交易仍由自动买入主进程调用现有服务端校验入口。
-选择“缠论”不会自动关闭大盘门禁，也不会自动启用实盘。
+缠论趋势门禁由 `SECTOR_AUTOBUY_CHAN_MARKET_GATE` 独立控制，默认 `off`；是否提交委托仍由模拟模式与服务端交易开关共同决定。
 
-联合模式的两套扫描及两份缓存预热并行执行，共用原任务截止时间；任何一路失败或日期不一致都不返回半份联合结果，大盘门禁要求两路均通过。120 秒信号有效期和 20 秒提交预留继续生效，子进程扫描时限不超过父任务预算。进度标明所属策略，联合预热汇总两路命中、补采、缺失及历史不足数量；已就绪时只记录缓存检查，不伪报重新预热。状态中的 `last_buy_result` / `last_buy_at` 单独保留最近选股结果和时间，后续预热完成不会覆盖它们。
+联合模式的两套扫描及两份缓存预热并行执行，共用原任务截止时间；任何一路采集失败或数据日期不一致都会使本轮失败。趋势门禁按 `joint_gate_policy` 处理：默认 `independent` 只剔除未通过策略的候选，`all` 要求两路均通过。120 秒信号有效期和 20 秒提交预留继续生效，子进程扫描时限不超过父任务预算。进度标明所属策略，联合预热汇总两路命中、补采、缺失及历史不足数量；已就绪时只记录缓存检查，不伪报重新预热。状态中的 `last_buy_result` / `last_buy_at` 单独保留最近选股结果和时间，后续预热完成不会覆盖它们。
 
 联合扫描统计按两路实际检查份数合计，包含同股在不同策略中的重复检查；最终候选仍按股票合并。结果日志分别列出两路扫描、未命中、无效/过期、计算失败及耗时，缠论另保留未命中原因。任何一路完全没有取得有效个股数据都会失败，不能把行情缺失表述为“没有信号”。
 

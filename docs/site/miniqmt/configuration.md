@@ -580,7 +580,7 @@ miniQMT 内部统一使用 `000001.SZ` / `600036.SH` / `920118.BJ` 格式。用�
 
 ## 自动买入配置
 
-原候选池筛选使用 `autobuy/miniqmt_autobuy.cfg`；尾盘策略使用根 `config.py` 的 `SECTOR_AUTOBUY_CONFIG`，无人值守预算使用同文件的 `AUTOBUY_*`。尾盘控制台支持的选项保存到 `.env`，环境变量优先，重启后生效。
+候选池部署默认文件 `autobuy/miniqmt_autobuy.cfg` 已合入 OptA2；尾盘与缠论策略使用根 `config.py` 的 `SECTOR_AUTOBUY_CONFIG`，无人值守预算使用同文件的 `AUTOBUY_*`。尾盘控制台支持的选项保存到 `.env`，环境变量优先，重启自动买入父进程后生效。`AutoBuyConfig()` 继续保留兼容代码默认值，实际部署以加载的配置文件为准。
 
 | 参数 | 位置 | 说明 |
 |------|------|------|
@@ -590,6 +590,25 @@ miniQMT 内部统一使用 `000001.SZ` / `600036.SH` / `920118.BJ` 格式。用�
 | `[risk].max_buys_per_run` | `autobuy/miniqmt_autobuy.cfg` | 单次触发最多买入数量 |
 | `[schedule].only_trade_time` | `autobuy/miniqmt_autobuy.cfg` | 使用真实市场时段判断，区别于模拟模式下恒为 True 的 `is_trade_time()` |
 
+### 候选池 OptA2 部署默认值
+
+| 参数 | 默认值 | 用途 |
+| --- | --- | --- |
+| `[filter].min_index_ma5_up_count` | `2` | 三个指数至少两个 MA5 向上 |
+| `min_turnover_rate` / `max_turnover_rate` | `0.03` / `0.15` | 换手率区间 |
+| `recent_volume_ratio_days` / `min_recent_volume_ratio` | `1` / `1.2` | 最近已收盘日量比 |
+| `max_today_volume_ratio` | `1.50` | 当日累计量比上限，旧盘中量比下限默认关闭 |
+| `enable_pct_change` / `min_pct_change` / `max_pct_change` | `true` / `0` / `0.055` | 当日涨幅区间 |
+| `max_upper_shadow_ratio` / `require_ma8_gt_ma20` | `0.40` / `true` | 上影线与均线排列 |
+| `max_price_to_ma8_ratio` | `1.05` | 现价相对 MA8 上限 |
+| `enable_ma20_range` / `min_price_to_ma20_deviation` / `max_price_to_ma20_deviation` | `true` / `0.01` / `0.05` | 现价相对 MA20 的闭区间 |
+| `max_20d_return` / `use_intraday_ma` | `0.25` / `true` | 历史涨幅上限与盘中均线 |
+| `[risk].selection_mode` / `score_scan_limit` | `score` / `50` | 对本轮通过者评分排序，最多扫描 50 只 |
+| `[risk].max_buys_per_run` / `simulation_mode` | `1` / `false` | 每轮最多买入 1 只；试跑显式使用 `--simulate` |
+| `[schedule].mode` / `daily_times` | `daily` / `14:40` | 交易日每日一次 |
+
+通过 `--config` 可指定另一份候选池配置，控制台仍读取默认文件。模板启用与参数含义见[候选池配置](autobuy.md#candidate-presets)。
+
 ### 尾盘与常驻参数
 
 | 参数 | 默认值 | 用途 |
@@ -597,14 +616,20 @@ miniQMT 内部统一使用 `000001.SZ` / `600036.SH` / `920118.BJ` 格式。用�
 | `MINIQMT_AUTOBUY_STRATEGY` | `candidate_pool` | 选择 `candidate_pool` / `sector_pullback` / `chan_f6b` |
 | `SECTOR_AUTOBUY_TIME` / `SECTOR_AUTOBUY_WINDOW_MINUTES` | `14:30` / `15` | 尾盘时点与窗口 |
 | `SECTOR_AUTOBUY_TOP_N` / `SECTOR_AUTOBUY_MAX_PER_SECTOR` | `3` / `1` | 每轮数量与行业上限 |
+| `SECTOR_AUTOBUY_MARKET_GATE` | `allA_ma34` | 板块共振门禁：`off` / `miniqmt_ma5` / `allA_ma34` / `both` |
+| `SECTOR_AUTOBUY_CHAN_MARKET_GATE` | `off` | 缠论独立趋势门禁 |
+| `SECTOR_AUTOBUY_JOINT_GATE_POLICY` | `independent` | 联合候选按子策略门禁过滤；`all` 要求两路通过 |
+| `SECTOR_AUTOBUY_MIN_SCORE` | `50` | 最低评分，0～100；0 关闭下限 |
+| `SECTOR_AUTOBUY_MAX_POSITIONS` | `5` | 持仓与在途买入代码并集上限；0 不另设上限 |
+| `SECTOR_AUTOBUY_ALLOW_STAR` / `SECTOR_AUTOBUY_ALLOW_CHINEXT` | `false` / `true` | 科创板/创业板扫描开关 |
 | `SECTOR_AUTOBUY_SIMULATION_MODE` | `true` | 尾盘默认模拟；控制台启动显式传递模式 |
 | `AUTOBUY_ENABLE_AUTOMATIC_PREWARM` | `true` | 环境变量可关闭自动预热 |
 | `AUTOBUY_PREWARM_TIMES` / `AUTOBUY_PREWARM_CUTOFF` | `08:50,13:40,15:40` / `14:20` | 交易日缓存检查时点及盘中截止 |
 | `AUTOBUY_PREWARM_TIMEOUT_SECONDS` | `600` | 独立预热预算（秒），直接修改根 `config.py`；盘中取该值与距离 14:20 剩余时间的较小值，联合两路使用相同父预算 |
 | `SECTOR_AUTOBUY_SCAN_TIMEOUT` | `300` | 尾盘扫描配置上限（秒）；不控制预热，交易扫描还受信号剩余有效期限制 |
 | `SECTOR_AUTOBUY_SIGNAL_MAX_AGE_SECONDS` / `AUTOBUY_SUBMIT_RESERVE_SECONDS` | `120` / `20` | 信号有效期及提交预留（秒），不因扩大预热预算而放宽 |
-| `AUTOBUY_HEARTBEAT_SECONDS` / `AUTOBUY_IDLE_LOG_SECONDS` | `30` / `300` | 状态心跳与正常等待日志间隔，二者分开 |
-| `AUTOBUY_PROGRESS_LOG_SECONDS` / `AUTOBUY_STALL_WARNING_SECONDS` | `15` / `60` | 采集进度限频与无新进度告警阈值；阶段切换和完成不省略 |
+| `AUTOBUY_HEARTBEAT_SECONDS` / `AUTOBUY_IDLE_LOG_SECONDS` | `30` / `1800` | 状态心跳与正常等待日志间隔，二者分开 |
+| `AUTOBUY_PROGRESS_LOG_SECONDS` / `AUTOBUY_STALL_WARNING_SECONDS` | `60` / `60` | 采集进度限频与无新进度告警阈值；阶段切换和完成不省略 |
 | `AUTOBUY_WORKER_ISSUE_LIMIT` / `AUTOBUY_WORKER_ISSUE_MAX_CHARS` | `8` / `400` | 子进程告警明细上限；保留计数、隐藏凭据并传回主窗口 |
 | `AUTOBUY_MAX_RETRIES` / `AUTOBUY_RETRY_SECONDS` | `3` / `(15,30,60)` | 未提交故障的最大重试次数与退避秒数 |
 | `AUTOBUY_WORKER_TIMEOUT_SECONDS` / `AUTOBUY_STOP_TIMEOUT_SECONDS` | `300` / `15` | 通用行情任务与优雅停止超时；尾盘采集另受扫描上限和信号时效限制 |
@@ -615,6 +640,8 @@ miniQMT 内部统一使用 `000001.SZ` / `600036.SH` / `920118.BJ` 格式。用�
 | `AUTOBUY_CACHE_CHECKPOINT_STOCKS` / `AUTOBUY_CACHE_MIN_COVERAGE_RATIO` | `100` / `0.99` | 缓存检查点与最低覆盖率，覆盖率剔除正常历史不足股票 |
 | `AUTOBUY_BACKUP_KEEP` / `AUTOBUY_RUN_RETENTION_DAYS` | `7` / `180` | 自有库维护备份份数及完成摘要保留天数 |
 | `AUTOBUY_ATOMIC_RETRY_SECONDS` | `(0.02,0.05,0.1,0.2)` | Windows 原子替换短暂占用退避 |
+
+趋势门禁 `off` 保留交易日历、当日行情、信号时效及未知委托保护；联合任一路采集失败或日期不一致仍使本轮失败。`both` 可分别表示选股方式或门禁模式，请按对应键区分。详细规则及三份环境预设见[独立门禁说明](autobuy.md#sector-gates)。
 
 预热预算和调度代码更新需重启 autobuy 父进程，刷新网页或只启动新行情子进程不能加载父进程修改。仅显式读取环境变量的选项支持 `.env` 覆盖，`AUTOBUY_PREWARM_TIMEOUT_SECONDS` 在根 `config.py` 中设置。
 
@@ -670,6 +697,7 @@ miniQMT 内部统一使用 `000001.SZ` / `600036.SH` / `920118.BJ` 格式。用�
 | SECTOR_AUTOBUY_STRATEGY_MODE | ma20_pullback | ma20_pullback / chan_f6b / both |
 | SECTOR_AUTOBUY_CHAN_STRENGTH | 0.06 | 缠论底分型反弹比例，须为 0~1 的有限数值 |
 | SECTOR_AUTOBUY_CHAN_BARS | 800 | 缠论前复权历史根数，120~800 |
+| SECTOR_AUTOBUY_CHAN_MARKET_GATE | off | 缠论独立趋势门禁，支持 off / miniqmt_ma5 / allA_ma34 / both |
 
 其他算法参数集中在根 config.py 的 SECTOR_AUTOBUY_CONFIG.chan_f6b，含行业白名单、买点种类、笔/线段间隔及联合加分。
 两种算法使用独立缓存，联合模式要求两者就绪。设置后通过尾盘控制页先预热、模拟验证，再按原交易条件运行。

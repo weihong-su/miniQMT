@@ -322,6 +322,10 @@ Vercel 仅托管浏览器页面；选股、定时预热和恢复任务在 Window
 
 交易记录中的 `autobuy` / `sector_pullback` 分别显示“自动买入”/“尾盘”；模拟选股不发送买入请求，也不会因此产生主程序成交流水。自动服务的心跳、缓存和任务阶段从 Windows 控制台查看，网页仍保持只读。
 
+主分支 2026-12-20 后，候选池默认 OptA2 在 14:40 评分选股；尾盘默认仍为 `ma20_pullback`，14:30 触发，最低评分 50、持仓及在途上限 5。缠论独立门禁默认 `off`，联合默认 `independent`；这些参数在 Windows 配置文件/控制台中管理，网页只负责监控。
+
+尾盘参数页 [1] 的 [k]/[l]/[m] 分别配置缠论门禁、最低评分、联合门禁策略。`presets/env.sector_*.example` 是可选示例，需合并键值后正常重启服务，不会因前端部署自动生效。
+
 更新后端需重启对应 Flask 和自动买入进程，前端标签更新需重新构建并部署。恢复任务仅在当前 Windows 用户登录后执行，且服从人工停止意图。详见[自动买入](../docs/site/miniqmt/autobuy.md)和[Web API](../docs/site/miniqmt/web-api.md#autobuy-protocol)。
 
 ### 方式 A: GitHub 自动部署（推荐）
