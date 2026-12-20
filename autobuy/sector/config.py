@@ -64,8 +64,15 @@ class AppConfig:
         if self.selection.stock_pool_scope not in (
                 "resonance_first", "strict_resonance_only", "all_stocks"):
             raise ValueError("尾盘股票范围配置无效")
-        if self.selection.market_gate_mode not in ("miniqmt_ma5", "allA_ma34", "both"):
+        if self.selection.market_gate_mode not in ("off", "miniqmt_ma5", "allA_ma34", "both"):
             raise ValueError("尾盘大盘门禁模式配置无效")
+        if self.chan_f6b.market_gate_mode not in ("off", "miniqmt_ma5", "allA_ma34", "both"):
+            raise ValueError("缠论大盘门禁模式配置无效")
+        if self.selection.joint_gate_policy not in ("independent", "all"):
+            raise ValueError("联合门禁策略必须为 independent 或 all")
+        if (not math.isfinite(self.selection.min_total_score) or
+                not 0 <= self.selection.min_total_score <= 100):
+            raise ValueError("尾盘最低入选评分必须为 0~100 的有限数值")
         if not 1 <= self.scan.max_workers <= 16 or self.scan.kline_count < 65:
             raise ValueError("尾盘并发应为 1~16，历史根数至少为 65")
         if self.scan.allow_bse:

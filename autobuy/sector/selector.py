@@ -94,6 +94,7 @@ def select_top_n_candidates(
     skipped_counts: Dict[str, int] = {}
     sector_counter: Dict[str, int] = {}
     max_per_sec = int(cfg.selection.max_per_sector)
+    min_score = float(getattr(cfg.selection, "min_total_score", 0.0) or 0.0)
 
     def _record_skip(c: StockCandidate, reason: str) -> None:
         skipped_counts[reason] = skipped_counts.get(reason, 0) + 1
@@ -120,6 +121,9 @@ def select_top_n_candidates(
     for cand in scored:
         if scope == "strict_resonance_only" and cand.resonance_tier >= 3:
             _record_skip(cand, "no_sector_resonance")
+            continue
+        if min_score > 0.0 and cand.total_score < min_score:
+            _record_skip(cand, f"below_min_score({min_score:g})")
             continue
         if cfg.autobuy.dedup_by_position and cand.xt_code in held_norm:
             _record_skip(cand, "already_held")

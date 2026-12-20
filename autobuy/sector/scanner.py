@@ -108,7 +108,7 @@ def evaluate_market_gate(
         else:
             current[symbol] = frame
     benchmarks = current
-    required = ("000001", "399001", "399005") if mode == "miniqmt_ma5" else ("880008",) if mode == "allA_ma34" else ("000001", "399001", "399005", "880008")
+    required = ("000001",) if mode == "off" else ("000001", "399001", "399005") if mode == "miniqmt_ma5" else ("880008",) if mode == "allA_ma34" else ("000001", "399001", "399005", "880008")
     for symbol in required:
         if symbol not in benchmarks:
             data_issues.setdefault(symbol, "指数数据缺失")
@@ -144,8 +144,9 @@ def evaluate_market_gate(
             "min_price_ratio": config.SECTOR_AUTOBUY_ALLA_MA34_MIN_RATIO,
         }
 
-    if not enabled:
+    if not enabled or mode == "off":
         passed = True
+        details["gate_disabled"] = True
     elif mode == "miniqmt_ma5":
         passed = miniqmt_ma5_ok
     elif mode == "allA_ma34":

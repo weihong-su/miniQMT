@@ -46,13 +46,24 @@ class TestCombinedScheduling(unittest.TestCase):
         self.assertEqual(value.elapsed_seconds, 0.25)
 
     def test_second_market_gate_cannot_be_ignored(self):
-        first, second = report([]), report([])
+        from test.test_chan_autobuy import candidate
+        first_c = candidate("002371", score=80)
+        second_c = candidate("000001", score=85)
+        first, second = report([first_c]), report([second_c])
         second.market_gate.passed = False
         scanners = [Mock(), Mock()]
         scanners[0].run_scan.return_value = first
         scanners[1].run_scan.return_value = second
+        # independent 默认策略：未通过门禁的子策略候选集必须被剔除，但放行的子策略仍可执行
         value = CombinedScanner(AppConfig(settings("both")), scanners=scanners).run_scan()
-        self.assertFalse(value.market_gate.passed)
+        self.assertTrue(value.market_gate.passed)
+        self.assertEqual([c.xt_code for c in value.stock_candidates], ["002371"])
+        self.assertEqual(value.market_gate.details["blocked_strategies"], ["chan_f6b"])
+        # all 策略：任一子门禁失败则整体阻断
+        all_cfg = settings("both")
+        all_cfg["selection"]["joint_gate_policy"] = "all"
+        blocked = CombinedScanner(AppConfig(all_cfg), scanners=scanners).run_scan()
+        self.assertFalse(blocked.market_gate.passed)
 
     def test_one_part_failure_does_not_return_other_part_as_joint_result(self):
         scanners = [Mock(), Mock()]

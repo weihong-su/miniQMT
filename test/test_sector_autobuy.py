@@ -397,7 +397,7 @@ class TestSectorProvider(unittest.TestCase):
         bench = df.copy()
         bench["close"] = range(100, 100 + len(bench))
         provider = SimpleNamespace(
-            fetch_benchmarks=lambda: {"000001": bench, "000300": bench},
+            fetch_benchmarks=lambda: {"000001": bench, "000300": bench, "880008": bench},
             discover_universes=lambda: ([{"sector_code": "880491", "sector_name": "半导体",
                                           "category": "industry", "is_standard56": True}],
                                         {"002371": "测试股票"}),

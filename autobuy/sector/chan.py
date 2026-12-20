@@ -9,7 +9,13 @@ import numpy as np
 import pandas as pd
 
 from .config import AppConfig
-from .indicators import clean_kline_df, evaluate_pullback_signal, is_limit_up_unbuyable, normalize_xt_code
+from .indicators import (
+    clean_kline_df,
+    evaluate_pullback_signal,
+    is_limit_up_unbuyable,
+    match_formula_mode,
+    normalize_xt_code,
+)
 from .provider import MootdxProvider, TDX_56_INDUSTRIES
 from .scanner import MarketPullbackScanner, StockCandidate, ScanReport, evaluate_market_gate
 from .vendor.chan_py.Common.ChanException import CChanException
@@ -336,8 +342,13 @@ class ChanScanner:
         self.provider.deadline = started + self.cfg.scan.timeout_seconds
         benchmarks = self.provider.fetch_benchmarks()
         day = now.strftime("%Y-%m-%d")
-        gate = evaluate_market_gate(benchmarks, mode=self.cfg.selection.market_gate_mode,
-            enabled=self.cfg.selection.enable_market_gate, expected_trade_date=day if is_live_intraday else None)
+        chan_gate_mode = getattr(self.cfg.chan_f6b, "market_gate_mode", "off")
+        gate = evaluate_market_gate(
+            benchmarks,
+            mode=chan_gate_mode,
+            enabled=bool(self.cfg.selection.enable_market_gate and chan_gate_mode != "off"),
+            expected_trade_date=day if is_live_intraday else None,
+        )
         if not gate.latest_trade_date or (is_live_intraday and gate.latest_trade_date != day):
             raise RuntimeError("缠论基准行情缺失或不是当日数据，停止选股")
         sectors, names = self.provider.discover_universes()
@@ -347,12 +358,17 @@ class ChanScanner:
         if not names:
             raise RuntimeError("缠论没有可用的白名单股票")
         sector_frames = self.provider.fetch_sectors_daily_parallel(sectors)
+        triggered = set()
         bullish = set()
         for code, bars in sector_frames.items():
             if not bars.empty and str(bars["date"].iloc[-1]) == gate.latest_trade_date:
                 value = evaluate_pullback_signal(bars, now_dt=now, is_index=True)
-                if value.get("valid") and value.get("is_bull_trend"):
-                    bullish.add(code)
+                if value.get("valid"):
+                    matched_ok, _ = match_formula_mode(value, self.cfg.scan.sector_formula_mode)
+                    if matched_ok:
+                        triggered.add(code)
+                    if value.get("is_bull_trend"):
+                        bullish.add(code)
         frames, stats = self.provider.fetch_stocks_daily_fast(
             names, gate.latest_trade_date, now, is_live_intraday)
         if not frames:
@@ -403,7 +419,7 @@ class ChanScanner:
                 v_ratio_15_60=value["v_ratio_15_60"], vol_shrink_ratio=0,
                 candle_pos=value["candle_pos"], formula_matched=value["formula_matched"],
                 industry_code=industry, industry_name=TDX_56_INDUSTRIES[industry],
-                resonance_tier=1 if industry in bullish or (value["has_seg_bsp"] and value["has_t1p"]) else 2,
+                resonance_tier=1 if (industry in triggered) or (value["has_seg_bsp"] and value["has_t1p"]) else 2,
                 total_score=value["total_score"], details=dict(value, strategy="chan_f6b",
                                                                precomputed_score=value["total_score"])))
         if counts["calculation_error"] and counts["calculation_error"] == len(frames):
@@ -440,8 +456,17 @@ class CombinedScanner:
         if first.trade_date != second.trade_date:
             raise RuntimeError("联合选股两种策略数据日期不一致")
         from .selector import score_stock_candidate
-        merged = {candidate.xt_code: candidate for candidate in first.stock_candidates}
-        for candidate in second.stock_candidates:
+        policy = getattr(self.cfg.selection, "joint_gate_policy", "independent")
+        gates = {'ma20_pullback': bool(first.market_gate.passed), 'chan_f6b': bool(second.market_gate.passed)}
+        enable_gate = bool(getattr(self.cfg.selection, "enable_market_gate", True))
+        if policy == "independent":
+            first_cands = first.stock_candidates if (not enable_gate or gates["ma20_pullback"]) else []
+            second_cands = second.stock_candidates if (not enable_gate or gates["chan_f6b"]) else []
+        else:
+            first_cands = first.stock_candidates
+            second_cands = second.stock_candidates
+        merged = {candidate.xt_code: candidate for candidate in first_cands}
+        for candidate in second_cands:
             previous = merged.get(candidate.xt_code)
             if previous is not None:
                 score = min(100, max(score_stock_candidate(previous), score_stock_candidate(candidate))
@@ -460,9 +485,10 @@ class CombinedScanner:
         first.stocks_scanned += second.stocks_scanned
         first.elapsed_seconds = round(time.monotonic() - started, 2)
         first.finished_at = datetime.now().isoformat()
-        gates = {'ma20_pullback': first.market_gate.passed, 'chan_f6b': second.market_gate.passed}
-        first.market_gate.passed = all(gates.values())
+        first.market_gate.passed = any(gates.values()) if policy == "independent" else all(gates.values())
         first.market_gate.details['strategy_gates'] = gates
+        first.market_gate.details['joint_gate_policy'] = policy
+        first.market_gate.details['blocked_strategies'] = [k for k, v in gates.items() if not v]
         first.provider_stats = {"strategy":"both", "strategy_label":strategy_label(self.cfg),
             "ma20_pullback":first.provider_stats, "chan_f6b":second.provider_stats, "analysis":counts}
         return first

@@ -1834,11 +1834,11 @@ def cmd_autobuy_config(_args):
         ("3", "SECTOR_AUTOBUY_WINDOW_MINUTES", "窗口分钟", "窗口不能超过 15:00"),
         ("4", "SECTOR_AUTOBUY_TOP_N", "选股数量", "正整数"),
         ("5", "SECTOR_AUTOBUY_MAX_PER_SECTOR", "每轮行业上限", "0=不限制"),
-        ("6", "SECTOR_AUTOBUY_MAX_POSITIONS", "账户持仓只数上限", "0=不另设上限"),
+        ("6", "SECTOR_AUTOBUY_MAX_POSITIONS", "账户持仓只数上限", "建议 5；0=不另设上限"),
         ("7", "SECTOR_AUTOBUY_STOCK_FORMULA", "个股公式", "strict / balanced / both"),
         ("8", "SECTOR_AUTOBUY_SECTOR_FORMULA", "板块公式", "strict / balanced / both"),
         ("9", "SECTOR_AUTOBUY_SCOPE", "共振范围", "resonance_first / strict_resonance_only / all_stocks"),
-        ("a", "SECTOR_AUTOBUY_MARKET_GATE", "大盘门禁", "miniqmt_ma5 / allA_ma34 / both"),
+        ("a", "SECTOR_AUTOBUY_MARKET_GATE", "板块共振大盘门禁", "off / miniqmt_ma5 / allA_ma34 / both"),
         ("c", "SECTOR_AUTOBUY_ALLOW_CHINEXT", "允许创业板", "true / false"),
         ("d", "SECTOR_AUTOBUY_ALLOW_STAR", "允许科创板", "true / false"),
         ("e", "SECTOR_AUTOBUY_DEDUP_DAYS", "防重自然日", "-1=永久，0=当天"),
@@ -1847,6 +1847,9 @@ def cmd_autobuy_config(_args):
         ("h", "SECTOR_AUTOBUY_STRATEGY_MODE", "尾盘选股方式", "ma20_pullback=板块共振 / chan_f6b=缠论 / both=联合"),
         ("i", "SECTOR_AUTOBUY_CHAN_STRENGTH", "缠论强底分型反弹", "比例，例如 0.06"),
         ("j", "SECTOR_AUTOBUY_CHAN_BARS", "缠论历史根数", "120~800"),
+        ("k", "SECTOR_AUTOBUY_CHAN_MARKET_GATE", "缠论大盘门禁", "off / miniqmt_ma5 / allA_ma34 / both"),
+        ("l", "SECTOR_AUTOBUY_MIN_SCORE", "最低入选评分", "0~100，默认 50，0=不限制"),
+        ("m", "SECTOR_AUTOBUY_JOINT_GATE_POLICY", "联合模式门禁策略", "independent=独立门禁 / all=同时满足"),
     ]
     while True:
         print("\n  自动筛选与尾盘买入配置")

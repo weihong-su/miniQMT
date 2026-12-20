@@ -190,6 +190,7 @@ def test_selector_top_n_diversification_and_dedup():
     cfg.selection.top_n = 3
     cfg.selection.max_per_sector = 1
     cfg.selection.stock_pool_scope = "resonance_first"
+    cfg.selection.min_total_score = 0.0
 
     cands = [
         _make_cand("688981", "中芯国际", "880491", "半导体", tier=1, atr=7.5),
