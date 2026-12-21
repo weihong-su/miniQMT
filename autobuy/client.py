@@ -160,7 +160,7 @@ class WebClient:
         """对单只股票下单。返回 (success, http_status, result_dict)。
 
         复用 execute_buy: strategy=custom_stock, quantity=1, stocks=[code]，
-        web 端按 config.POSITION_UNIT 决定单笔金额。
+        web 端按 AUTOBUY_POSITION_UNIT 决定单笔金额，未配置时沿用当前 POSITION_UNIT。
         """
         context = getattr(self, "automatic_context", None)
         if context:

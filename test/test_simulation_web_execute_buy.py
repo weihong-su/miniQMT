@@ -85,6 +85,9 @@ class TestWebExecuteBuySimulation(unittest.TestCase):
         config.WEB_API_TOKEN = cls._orig_token
 
     def setUp(self):
+        amount_env = patch.dict(os.environ, {"AUTOBUY_POSITION_UNIT": ""})
+        amount_env.start()
+        self.addCleanup(amount_env.stop)
         self._orig = {
             'balance': config.SIMULATION_BALANCE,
             'sim_mode': config.ENABLE_SIMULATION_MODE,
@@ -324,6 +327,50 @@ class TestWebExecuteBuySimulation(unittest.TestCase):
         validate.assert_called_once()
         self.assertEqual(response.get_json()["success_count"], 0)
         self.assertIsNone(self._position("000001.SZ"))
+
+    def test_L2_autobuy_amount_is_independent_of_manual_amount(self):
+        """独立额度贯通自动建仓，手动买入仍读取当前主程序配额。"""
+        from datetime import datetime
+        stamp = datetime(2026, 12, 10, 14, 30)
+        body = {"strategy": "custom_stock", "quantity": 1, "stocks": ["000001.SZ"],
+                "automatic_source": "candidate_pool", "account_id": "test_a",
+                "signal_time": stamp.isoformat(), "amount": 99999}
+        with patch.dict(os.environ, {"AUTOBUY_POSITION_UNIT": "7500"}), \
+             patch.object(config, "ENABLE_AUTO_OPERATION", True), \
+             patch.object(config, "is_trade_time", return_value=True), \
+             patch("autobuy.sector.execution.settlement_db.get_account_id", return_value="test_a"), \
+             patch("autobuy.sector.execution.datetime", wraps=datetime) as clock, \
+             patch.object(self.executor, "buy_stock", wraps=self.executor.buy_stock) as buy, \
+             patch.object(self.strategy, "manual_buy", wraps=self.strategy.manual_buy) as manual_buy:
+            clock.now.return_value = stamp
+            automatic = self.client.post("/api/actions/execute_buy", json=body)
+            with patch.dict(os.environ, {"AUTOBUY_POSITION_UNIT": "wrong"}):
+                manual = self._buy(["600000.SH"])
+        self.assertEqual(automatic.get_json()["success_count"], 1)
+        self.assertEqual(manual.get_json()["success_count"], 1)
+        self.assertEqual(buy.call_args_list[0].kwargs["amount"], 7500)
+        manual_buy.assert_called_once_with(stock_code="600000.SH", amount=35000)
+        self.assertGreater(float(self._position("600000.SH")["volume"]),
+                           float(self._position("000001.SZ")["volume"]))
+        self.assertEqual(config.POSITION_UNIT, 35000)
+
+    def test_L2_legacy_automatic_header_uses_independent_amount(self):
+        """兼容自动买入请求使用同一额度，非法额度不能产生模拟持仓。"""
+        body = {"strategy": "custom_stock", "quantity": 1, "stocks": ["000001.SZ"]}
+        headers = {"X-Automatic-Trade": "1"}
+        with patch.object(self.executor, "buy_stock", wraps=self.executor.buy_stock) as buy, \
+             patch.object(self.strategy, "manual_buy", wraps=self.strategy.manual_buy) as manual_buy:
+            with patch.dict(os.environ, {"AUTOBUY_POSITION_UNIT": "7500"}):
+                response = self.client.post("/api/actions/execute_buy", json=body, headers=headers)
+            self.assertEqual(response.get_json()["success_count"], 1)
+            manual_buy.assert_called_once_with(stock_code="000001.SZ", amount=7500)
+            with patch.dict(os.environ, {"AUTOBUY_POSITION_UNIT": "wrong"}):
+                body["stocks"] = ["600000.SH"]
+                rejected = self.client.post("/api/actions/execute_buy", json=body, headers=headers)
+        self.assertEqual(rejected.status_code, 500)
+        self.assertIn("AUTOBUY_POSITION_UNIT", rejected.get_json()["message"])
+        self.assertIsNone(self._position("600000.SH"))
+        buy.assert_called_once()
 
     # ---------- 用例 ----------
 

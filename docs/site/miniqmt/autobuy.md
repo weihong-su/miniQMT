@@ -56,6 +56,22 @@ python -m autobuy.app --strategy candidate_pool --once --simulate
 
 ---
 
+<a id="autobuy-position-unit"></a>
+
+### 自动买入独立额度
+
+在项目根目录 `.env` 设置每只股票、每次买入的目标金额（元）：
+
+```dotenv
+AUTOBUY_POSITION_UNIT=10000
+```
+
+候选池、尾盘共振、缠论和联合选股共用此额度。未设置、留空或仅含空格时，服务端在每次下单时读取 miniQMT 当前的 `POSITION_UNIT`，包括通过 Web 调整后的值；非空值必须是大于 0 的有限数字，无效值会拒绝自动买入。
+
+修改后重启目标账号的 miniQMT 主程序 / web1.0 Flask 服务；仅重启 autobuy 或刷新网页不能更新服务端已加载的 `.env`。用户/系统环境变量优先于 `.env`。手动买入继续使用主程序配额；自动买入仍受原有整手换算、可用资金、最大持仓和防重约束。
+
+---
+
 ## 尾盘选股与买入控制
 
 通过 `miniqmt.bat` → **[2] 服务管理 → [w] 尾盘选股与买入控制**，
@@ -246,7 +262,7 @@ python -m autobuy.app --strategy candidate_pool --config autobuy/miniqmt_autobuy
 - 候选池数据量较大时，将 `latest_n_dates` 调小到 `1` 可以明显降低检查量。
 - `volume_unit_multiplier` 默认按“手”转“股”处理；如果数据源成交量已是股，应改为 `1`。
 - 科创板/创业板标的需要账户权限；无权限或最小交易单位不满足时由 QMT 拒单，模块只记录结果。
-- 自动买入只负责“买入入口”，风险控制仍依赖主程序配置，如 `POSITION_UNIT`、止盈止损和最大持仓限制。
+- 自动买入只负责“买入入口”，单笔金额优先使用 `AUTOBUY_POSITION_UNIT`，未配置时读取当前 `POSITION_UNIT`；止盈止损和最大持仓等保护仍由主程序执行。
 
 <a id="unattended-runtime"></a>
 

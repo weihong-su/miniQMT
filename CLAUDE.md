@@ -262,12 +262,13 @@ Get-Content logs/qmt_trading.log -Wait  # Windows PowerShell
 
 ### 自动买入默认值与独立门禁（2026-12-21）
 
+- 自动买入单笔额度由目标 Flask 的 `config.get_autobuy_position_unit()` 在提交前解析：`.env` / 环境变量 `AUTOBUY_POSITION_UNIT` 为有限正数时独立生效，未配置或空白时读取当前 `POSITION_UNIT`；无效值在请求占位前拒绝，手动买入仍沿用主程序配额。修改 `.env` 需重启目标主程序 / Flask 服务。
 - 候选池部署文件 `autobuy/miniqmt_autobuy.cfg` 默认 OptA2：`score`、扫描上限 50、14:40、至少两个指数 MA5 向上；`AutoBuyConfig()` 保留兼容代码默认值，以加载的部署文件为准。
 - 尾盘默认仍为 `ma20_pullback`；根 `config.py` 默认 MA34 门禁、最低评分 50、持仓及在途上限 5、不扫描科创板。缠论趋势门禁独立，默认 `miniqmt_ma5`，只接受 `miniqmt_ma5` / `allA_ma34` / `both`。
 - 联合默认 `independent` 仅剔除被阻断策略的候选，`all` 要求两路通过；任一路行情失败或日期不一致仍停止本轮，保留日历、信号及未知委托防重。
 - 三份 `presets/env.sector_*.example` 不自动写入 `.env`。控制台 [2] → [w] → [1] 的 [k]/[l]/[m] 配置缠论门禁、最低评分和联合门禁策略，修改后正常重启父进程。
 - 缠论配置与控制台均拒绝 `off`，保留总门禁开关默认开启；旧 `.env` / 环境变量与恢复快照需迁移后正常启动保存新配置，禁止为此清空防重库。
-- 软件验收：40 组、208 次模块执行、4797 次用例执行全部通过；去重 146 模块、3190 用例，失败/错误/跳过/加载失败均为 0。见[门禁补丁验收](docs/plans/chan_market_gate_patch_report_20261221.md)。
+- 软件验收：40 组、208 次模块执行、4809 次用例执行全部通过；去重 146 模块、3200 用例，失败/错误/跳过/加载失败均为 0。见[独立额度验收](docs/plans/autobuy_position_unit_report_20261221.md)。
 
 ### 缠论尾盘接入（2026-12-12）
 
@@ -1030,7 +1031,7 @@ thread_monitor.get_status()
 | `grid_pause_after_full_exit` | critical | 全仓止盈或止损成交后的同股网格暂停 |
 | `positions_cache` | critical | 持仓缓存失效、版本触发与假空窗口防护 |
 | `settlement_export` | critical | 交割单、快照、净值、手续费及券商导入导出 |
-| `fast` | critical | 快速验证子集（当前配置 61 个模块、1593 次用例执行） |
+| `fast` | critical | 快速验证子集（当前配置 61 个模块、1595 次用例执行） |
 
 **测试统计（v3.9.9 正式发布）**：2026-12-12，在隔离模拟副本实际执行原回归器 `--all-with-fast`：**40 组、197 次模块执行、4513 次用例执行全部通过**，失败/错误/跳过/加载失败均为 0。与 v3.9.8 的 4188 次同口径，增加 325 次。另报 136 个唯一配置模块、2971 个唯一配置用例；额外网关专项 7 模块 140 项通过，合并唯一覆盖为 143 模块、3111 用例。此前 3072/3098 为开发阶段去重口径。详见[正式发布报告](docs/plans/release_v3.9.9_republish_report_20261212.md)。
 

@@ -18,7 +18,7 @@
 
 **当前版本：v3.9.9（2026-12-12）**。本版支持缠论无人值守直接任务、XtQuantManager 文件 IPC、持久防重和 HTTP 回报。完整含 fast 回归 4513 次全部通过，统计口径与 v3.9.8 的 4188 次一致，详见 [变更日志](CHANGELOG.md#399---2026-12-12)。
 
-**主分支更新（2026-12-21，Unreleased）**：候选池默认采用 OptA2；尾盘默认仍为 `ma20_pullback`，新增缠论独立门禁、最低评分 50 和默认 5 只持仓上限。缠论门禁默认 `miniqmt_ma5` 并拒绝 `off`。本轮软件验收为 40 组、208 次模块执行、4797 次用例执行全部通过，去重 146 模块、3190 用例。详见[自动买入说明](docs/site/miniqmt/autobuy.md)与[验收记录](docs/plans/chan_market_gate_patch_report_20261221.md)。
+**主分支更新（2026-12-21，Unreleased）**：自动买入支持 `.env` 独立单笔额度 `AUTOBUY_POSITION_UNIT`，未配置时读取目标账号 miniQMT 当前 `POSITION_UNIT`。候选池默认 OptA2，尾盘默认 `ma20_pullback`，缠论默认 MA5 门禁。本轮完整回归为 40 组、208 次模块执行、4809 次用例执行全部通过，去重 146 模块、3200 用例。详见[额度配置](docs/site/miniqmt/autobuy.md#autobuy-position-unit)与[验收记录](docs/plans/autobuy_position_unit_report_20261221.md)。
 
 miniQMT 是一个专为A股市场设计的**无人值守量化交易系统**,集成了自动化交易策略执行、智能持仓管理、动态止盈止损等功能。系统采用双层存储架构和线程自愈机制,可7x24小时稳定运行。
 
@@ -342,6 +342,8 @@ MARKET_HEALTH_ALLOW_MOOTDX_FOR_TRADING = False
 
 ### 自动买入模块
 
+在项目根目录 `.env` 设置 `AUTOBUY_POSITION_UNIT=10000` 可为所有 autobuy 选股方式指定独立单笔金额（元）；不设置或留空时，按下单时目标账号 miniQMT 当前配额执行，包括 Web 调整后的值。修改后重启目标主程序 / Flask 服务，详见[独立额度说明](docs/site/miniqmt/autobuy.md#autobuy-position-unit)。
+
 `autobuy/` 独立于主交易线程。候选池部署默认已采用 OptA2：交易日 14:40 触发，三个指数至少两个 MA5 向上，最多扫描 50 只，通过者按评分选取最多 1 只；保留持仓和历史买入防重，复用目标 Flask 的 `/api/actions/execute_buy`。
 
 尾盘默认仍为 `ma20_pullback`，14:30 触发；默认全 A MA34 门禁、最低评分 50、持仓及在途买入上限 5、关闭科创板扫描。缠论门禁默认 `miniqmt_ma5`，配置不再接受 `off`，联合模式默认 `independent`，行情日期、交易时段、信号有效期与未知委托防重继续校验。三份 `presets/env.sector_*.example` 仅供选择合并，不自动启用。旧配置中的 `SECTOR_AUTOBUY_CHAN_MARKET_GATE=off` 需迁移后正常重启，详见[门禁升级步骤](docs/site/miniqmt/autobuy.md#chan-gate-upgrade)。
@@ -392,7 +394,7 @@ Web1.0 分别展示账户数据新鲜度、实时/参考行情、开盘财务校
 
 ### 回归测试框架（推荐）
 
-当前回归配置包含 40 个测试组（含 `fast`）。2026-12-21 验收缠论门禁补丁：在隔离模拟源码副本中执行 `--all-with-fast`：**40 组、208 次模块执行、4797 次用例执行全部通过**，失败、错误、跳过和模块加载失败均为 0。去重覆盖 **146 个模块、3190 个用例**；执行次数含跨组与 fast 重复，两种口径分开统计。详见[本轮软件验收](docs/plans/chan_market_gate_patch_report_20261221.md)。
+当前回归配置包含 40 个测试组（含 `fast`）。2026-12-21 在自动买入独立额度改动后的隔离模拟源码副本中执行 `--all-with-fast`：**40 组、208 次模块执行、4809 次用例执行全部通过**，失败、错误、跳过和模块加载失败均为 0。去重覆盖 **146 个模块、3200 个用例**；执行次数含跨组与 fast 重复，两种口径分开统计。详见[本轮软件验收](docs/plans/autobuy_position_unit_report_20261221.md)。
 
 完整分组回归优先使用隔离入口：
 

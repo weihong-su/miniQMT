@@ -318,6 +318,8 @@ Vite 从根目录 `release_version.json` 读取 `releaseVersion` 并注入页面
 
 ### 自动买入与尾盘服务部署边界
 
+自动买入独立单笔额度可在 `.env` 设置 `AUTOBUY_POSITION_UNIT=10000`（元）；未设置或留空时，按下单时目标账号 miniQMT 当前 `POSITION_UNIT` 执行。独立额度覆盖候选池、尾盘共振、缠论及联合选股，手动买入仍使用主程序配额。修改 `.env` 后重启目标主程序 / Flask 服务，网页刷新或仅重启 autobuy 不能更新服务端已加载的值。
+
 Vercel 仅托管浏览器页面；选股、定时预热和恢复任务在 Windows 上运行，由 `miniqmt.bat` → **[2] → [w]** 管理。自动买入进程连接目标账号 Flask，后端需提供 `autobuy_protocol=1`；不要将其 `base_url` 指向仅有兼容查询接口的网关。
 
 交易记录中的 `autobuy` / `sector_pullback` 分别显示“自动买入”/“尾盘”；模拟选股不发送买入请求，也不会因此产生主程序成交流水。自动服务的心跳、缓存和任务阶段从 Windows 控制台查看，网页仍保持只读。

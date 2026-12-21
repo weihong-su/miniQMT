@@ -4,7 +4,7 @@
 
 当前发布版本：**v3.9.9（2026-12-12）**。主要变更见[版本日志](../changelog.md)，HTTP 网关接入见[网关 IPC](../xqm/guides/file-ipc.md)，长期运行维护见[无人值守运行](unattended.md#runtime-retention)。
 
-主分支更新（2026-12-21，Unreleased）：候选池默认 OptA2 评分选股，尾盘缠论默认 MA5 门禁并拒绝 off 配置，保留最低评分和联合策略过滤；40 组、4797 次软件回归全部通过。配置与边界见[自动买入](autobuy.md)。
+主分支更新（2026-12-21，Unreleased）：自动买入支持 `.env` 独立单笔额度，留空时沿用 miniQMT 当前配额；保留 OptA2 默认和缠论 MA5 门禁。40 组、4809 次完整软件回归全部通过。配置与边界见[自动买入](autobuy.md#autobuy-position-unit)。
 
 ## 核心特性
 

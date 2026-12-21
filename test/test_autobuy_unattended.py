@@ -332,6 +332,7 @@ class TestAutomaticRequestLedger(unittest.TestCase):
         from autobuy.sector import execution
         self.execution = execution
         for control in [
+            patch.dict(os.environ, {"AUTOBUY_POSITION_UNIT": ""}),
             patch.object(config, "DB_PATH", self.db),
             patch.object(config, "ENABLE_AUTO_OPERATION", True),
             patch.object(config, "ENABLE_ALLOW_BUY", True),
@@ -360,6 +361,50 @@ class TestAutomaticRequestLedger(unittest.TestCase):
         self.assertEqual(str(first), str(second))
         self.executor.buy_stock.assert_called_once()
         self.assertEqual(self.executor.buy_stock.call_args.kwargs["request_id"], self.rid)
+
+    def test_independent_amount_applies_to_both_automatic_sources(self):
+        with patch.dict(os.environ, {"AUTOBUY_POSITION_UNIT": "7500"}):
+            for source in ("candidate_pool", "sector_pullback"):
+                body = dict(self.body, automatic_source=source, amount=99999,
+                            request_id=request_id("UNIT_A", "2026-12-10", "14:30",
+                                                  source, "600000", True))
+                self.assertEqual(self.execution.execute_sector_buy(
+                    "600000", body, self.pm, self.executor), 901)
+        self.assertEqual(self.executor.buy_stock.call_count, 2)
+        for call in self.executor.buy_stock.call_args_list:
+            self.assertEqual(call.kwargs["amount"], 7500)
+
+    def test_blank_amount_reads_current_main_quota_at_submission(self):
+        with patch.dict(os.environ, {"AUTOBUY_POSITION_UNIT": ""}):
+            for code, amount in (("600000", 6000), ("600001", 9000)):
+                body = dict(self.body, request_id=request_id(
+                    "UNIT_A", "2026-12-10", "14:30", "candidate_pool", code, True))
+                with patch.object(config, "POSITION_UNIT", amount):
+                    self.assertEqual(self.execution.execute_sector_buy(
+                        code, body, self.pm, self.executor), 901)
+        self.assertEqual([call.kwargs["amount"] for call in
+                          self.executor.buy_stock.call_args_list], [6000, 9000])
+
+    def test_invalid_amount_does_not_claim_or_submit_request(self):
+        from autobuy.request_ledger import read_request
+        for raw in ("0", "-1", "nan", "inf", "wrong"):
+            with self.subTest(raw=raw), patch.dict(
+                    os.environ, {"AUTOBUY_POSITION_UNIT": raw}):
+                self.assertIsNone(self.execution.execute_sector_buy(
+                    "600000", self.body, self.pm, self.executor))
+                self.assertIsNone(read_request(self.rid))
+        self.executor.buy_stock.assert_not_called()
+
+    def test_amount_change_does_not_resubmit_previous_request(self):
+        with patch.dict(os.environ, {"AUTOBUY_POSITION_UNIT": "8000"}):
+            first = self.execution.execute_sector_buy(
+                "600000", self.body, self.pm, self.executor)
+        with patch.dict(os.environ, {"AUTOBUY_POSITION_UNIT": "16000"}):
+            second = self.execution.execute_sector_buy(
+                "600000", self.body, self.pm, self.executor)
+        self.assertEqual(str(first), str(second))
+        self.executor.buy_stock.assert_called_once()
+        self.assertEqual(self.executor.buy_stock.call_args.kwargs["amount"], 8000)
 
     def test_unknown_request_never_retries_broker(self):
         from autobuy.request_ledger import read_request

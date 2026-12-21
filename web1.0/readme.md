@@ -94,6 +94,8 @@ web1.0 是 miniQMT 当前的 Flask 直连监控界面，由 `web_server.py` 启�
 
 ### 自动买入策略与网页开关
 
+自动买入独立单笔额度可在 `.env` 设置 `AUTOBUY_POSITION_UNIT=10000`（元）；未设置或留空时，按下单时目标账号 miniQMT 当前 `POSITION_UNIT` 执行。独立额度覆盖候选池、尾盘共振、缠论及联合选股，手动买入仍使用主程序配额。修改 `.env` 后重启目标主程序 / Flask 服务，网页刷新或仅重启 autobuy 不能更新服务端已加载的值。
+
 | 功能 | 当前入口与默认值 |
 | --- | --- |
 | 候选池 OptA2 | `autobuy/miniqmt_autobuy.cfg`；14:40、评分选股、最多扫描 50 只、每轮最多 1 只 |

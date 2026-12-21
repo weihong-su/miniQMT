@@ -616,6 +616,21 @@ MAX_POSITION_VALUE = 70000  # 单只股票最大持仓金额
 MAX_TOTAL_POSITION_RATIO = 0.95  # 最大总持仓比例（占总资金）
 SIMULATION_BALANCE = 1000000 # 模拟持仓
 
+
+def get_autobuy_position_unit():
+    """自动买入单笔金额；未配置时读取主程序当前配额。"""
+    raw = os.environ.get("AUTOBUY_POSITION_UNIT", "").strip()
+    if not raw:
+        return POSITION_UNIT
+    try:
+        amount = float(raw)
+        if 0 < amount < float("inf"):
+            return amount
+    except ValueError:
+        pass
+    raise ValueError("AUTOBUY_POSITION_UNIT 必须为大于 0 的有限金额（元）")
+
+
 # ======================= 补仓策略配置（止盈止损策略专用） =======================
 # 说明：此配置仅用于动态止盈止损策略的补仓功能，与网格交易策略无关
 BUY_GRID_LEVELS = [1.0, 0.93, 0.88]  # 建仓价格网格（第一个是初次建仓价格比例，后面是补仓价格比例）

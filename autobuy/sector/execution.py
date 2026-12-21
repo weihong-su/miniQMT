@@ -42,6 +42,7 @@ def execute_sector_buy(stock_code, request_data, position_manager, executor):
             from .config import find_slot
             if find_slot(now) is None:
                 return None
+        amount = config.get_autobuy_position_unit()
         quote = executor.data_manager.get_latest_data(code)
         price = float((quote or {}).get("lastPrice") or 0)
         if not math.isfinite(price) or price <= 0:
@@ -53,7 +54,7 @@ def execute_sector_buy(stock_code, request_data, position_manager, executor):
             return None
         if rid and not claim_request(rid, source, code, now.strftime("%Y-%m-%d")):
             return None
-        kwargs = {"amount": config.POSITION_UNIT,
+        kwargs = {"amount": amount,
                   "strategy": config.SECTOR_AUTOBUY_STRATEGY_NAME if source == "sector_pullback"
                   else config.AUTOBUY_STRATEGY_NAME}
         if rid:

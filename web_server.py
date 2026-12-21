@@ -1684,8 +1684,9 @@ def execute_buy():
                     blocked_stocks.append(stock_code)
                     logger.warning(f"{stock_code} 已达止损条件且股份受限，拒绝自动买入请求")
                     continue
-            # 计算买入金额
-            amount = config.POSITION_UNIT
+            # 自动来源使用独立额度，手动买入沿用主程序当前配额。
+            amount = (config.get_autobuy_position_unit()
+                      if request.headers.get('X-Automatic-Trade') == '1' else config.POSITION_UNIT)
             
             # 执行买入
             order_id = trading_strategy.manual_buy(

@@ -24,6 +24,7 @@ os.environ.setdefault(
     os.path.join(os.path.dirname(__file__), "logs", "trade_calendar_test.db"),
 )
 
+import config as main_config
 import trade_calendar
 from autobuy.config import AutoBuyConfig, load_config
 from autobuy.pool import normalize_code, read_candidates, recent_trading_dates, to_xt_code
@@ -120,6 +121,46 @@ class TestAutoBuyConfig(unittest.TestCase):
         with patch.dict(os.environ, {"QMT_API_TOKEN": "env-token-xyz"}):
             cfg = load_config(path)
         self.assertEqual(cfg.api_token, "cfg-token")
+
+    def test_buy_amount_unset_or_blank_follows_current_position_unit(self):
+        for raw in (None, "", "   "):
+            with self.subTest(raw=raw), patch.dict(os.environ, {}), \
+                 patch.object(main_config, "POSITION_UNIT", 6000):
+                if raw is None:
+                    os.environ.pop("AUTOBUY_POSITION_UNIT", None)
+                else:
+                    os.environ["AUTOBUY_POSITION_UNIT"] = raw
+                self.assertEqual(main_config.get_autobuy_position_unit(), 6000)
+                main_config.POSITION_UNIT = 9000
+                self.assertEqual(main_config.get_autobuy_position_unit(), 9000)
+
+    def test_buy_amount_override_accepts_positive_amount(self):
+        with patch.object(main_config, "POSITION_UNIT", 35000):
+            for raw, expected in (("8000", 8000), (" 12345.67 ", 12345.67)):
+                with self.subTest(raw=raw), patch.dict(
+                        os.environ, {"AUTOBUY_POSITION_UNIT": raw}):
+                    self.assertEqual(main_config.get_autobuy_position_unit(), expected)
+                    self.assertEqual(main_config.POSITION_UNIT, 35000)
+
+    def test_buy_amount_invalid_values_are_rejected(self):
+        for raw in ("0", "-1", "nan", "inf", "-inf", "1e309", "wrong", "true"):
+            with self.subTest(raw=raw), patch.dict(
+                    os.environ, {"AUTOBUY_POSITION_UNIT": raw}):
+                with self.assertRaisesRegex(ValueError, "AUTOBUY_POSITION_UNIT"):
+                    main_config.get_autobuy_position_unit()
+
+    def test_buy_amount_dotenv_respects_environment_priority(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, ".env")
+            with open(path, "w", encoding="utf-8") as stream:
+                stream.write('AUTOBUY_POSITION_UNIT="7000.50"\n')
+            for existing, expected in ((None, 7000.50), ("9000", 9000)):
+                with self.subTest(existing=existing), patch.dict(os.environ, {}):
+                    os.environ.pop("AUTOBUY_POSITION_UNIT", None)
+                    if existing is not None:
+                        os.environ["AUTOBUY_POSITION_UNIT"] = existing
+                    main_config._load_dotenv_fallback(path)
+                    self.assertEqual(main_config.get_autobuy_position_unit(), expected)
 
     def test_missing_file(self):
         with self.assertRaises(FileNotFoundError):

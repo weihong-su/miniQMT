@@ -128,7 +128,22 @@ python -m autobuy.app --strategy candidate_pool --simulate  # 持续调度试跑
 
 ### [web] 下单通道
 - `base_url` — 目标账号 web_server(多账号改端口);`api_token` — 对应 `QMT_API_TOKEN`
-- 单笔金额沿用 web 端 `config.POSITION_UNIT`
+- 单笔金额优先使用 `.env` 的 `AUTOBUY_POSITION_UNIT`，未配置时沿用目标 Web 服务当前 `config.POSITION_UNIT`
+
+<a id="autobuy-position-unit"></a>
+
+### 自动买入独立额度
+
+在项目根目录 `.env` 设置每只股票、每次买入的目标金额（元）：
+
+```dotenv
+AUTOBUY_POSITION_UNIT=10000
+```
+
+候选池、尾盘共振、缠论和联合选股共用此额度。未设置、留空或仅含空格时，服务端在每次下单时读取 miniQMT 当前的 `POSITION_UNIT`，包括通过 Web 调整后的值；非空值必须是大于 0 的有限数字，无效值会拒绝自动买入。
+
+修改后重启目标账号的 miniQMT 主程序 / web1.0 Flask 服务；仅重启 autobuy 或刷新网页不能更新服务端已加载的 `.env`。用户/系统环境变量优先于 `.env`。手动买入继续使用主程序配额；自动买入仍受原有整手换算、可用资金、最大持仓和防重约束。
+
 
 ### [schedule] 触发
 - `mode` — `daily` / `interval` / `both`，部署默认 `daily`，交易日 14:40 执行一次
@@ -259,7 +274,7 @@ miniqmt.bat autobuy-stop
 
 手动 CLI 的实盘启用条件：设置 `SECTOR_AUTOBUY_SIMULATION_MODE=false` 后重启自动买入，
 目标主程序处于实盘模式，并开启 `ENABLE_AUTO_OPERATION` 与
-`ENABLE_ALLOW_BUY`。单笔金额仍使用目标主程序的 `POSITION_UNIT`；
+`ENABLE_ALLOW_BUY`。单笔金额优先使用 `AUTOBUY_POSITION_UNIT`，未配置时读取目标主程序当前 `POSITION_UNIT`；
 尾盘请求经过 `validate_trading_signal()` 后进入自动买入资金预占路径。
 `ENABLE_AUTO_TRADING` 继续控制原动态止盈止损等策略。
 

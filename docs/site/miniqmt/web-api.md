@@ -259,6 +259,8 @@ IPC 实盘模式返回下列结构，其他模式下 `ipc` 可为空：
 | `simulation_mode` | 与目标后端执行模式核对，禁止跨模式复用回执 |
 | `dedup_by_position` | 按策略决定是否排除已持仓股票 |
 
+自动买入单笔金额由目标 Flask 的 `.env` / 环境变量 `AUTOBUY_POSITION_UNIT` 决定，未设置或空白时读取当前 `POSITION_UNIT`；请求体中的 `amount` 不能覆写服务端配额。非空无效金额在请求占位前拒绝，修改后需重启目标主程序 / Flask 服务。具体配置见[独立额度](autobuy.md#autobuy-position-unit)。
+
 当前模块每个请求只提交一只股票，`quantity=1`。服务端先检查账号、自动操作/买入开关、信号、持仓和执行器限额，再持久化请求占位并调用交易执行器；同一账号重复请求返回既有结果，不重复下单。请求标识由模块生成，排障时不要手工构造新标识重发。
 
 买入响应保留原有 `success_count` 等字段，并为自动请求增加 `orders` 回执数组。回执包含 `request_id`、`stock_code`、`state`、`order_id`；已有台账记录还包含账号、来源及模式等信息。

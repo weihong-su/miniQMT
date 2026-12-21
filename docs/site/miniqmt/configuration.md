@@ -584,11 +584,14 @@ miniQMT 内部统一使用 `000001.SZ` / `600036.SH` / `920118.BJ` 格式。用�
 
 | 参数 | 位置 | 说明 |
 |------|------|------|
-| `POSITION_UNIT` | `config.py` | 自动买入最终复用 Web 买入 API，单笔金额沿用主程序买入金额 |
+| `AUTOBUY_POSITION_UNIT` | 环境变量 / 项目 `.env` | 自动买入独立单笔金额（元），必须是有限正数；不设置或留空则使用下单时目标主程序当前 `POSITION_UNIT` |
+| `POSITION_UNIT` | `config.py` / Web 配置 | 主程序当前单次买入金额；自动买入未配置独立额度时实时沿用 |
 | `QMT_API_TOKEN` | 环境变量 / 项目 `.env` | `[web].api_token` 留空时自动读取，与目标 Flask 凭据一致 |
 | `[web].base_url` | `autobuy/miniqmt_autobuy.cfg` | 目标账号 Web 服务地址，多账号时按端口切换 |
 | `[risk].max_buys_per_run` | `autobuy/miniqmt_autobuy.cfg` | 单次触发最多买入数量 |
 | `[schedule].only_trade_time` | `autobuy/miniqmt_autobuy.cfg` | 使用真实市场时段判断，区别于模拟模式下恒为 True 的 `is_trade_time()` |
+
+独立额度示例：`AUTOBUY_POSITION_UNIT=10000`。适用于候选池、尾盘共振、缠论和联合选股，配置后重启目标账号的 miniQMT 主程序 / web1.0 Flask 服务；仅重启 autobuy 不会更新目标服务已加载的 `.env`。环境变量优先于 `.env`。手动买入仍使用当前 `POSITION_UNIT`，可用资金和最大持仓等保护继续生效。
 
 ### 候选池 OptA2 部署默认值
 

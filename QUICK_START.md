@@ -103,6 +103,16 @@ python -m autobuy.app --strategy candidate_pool --once --simulate
 
 休市时即使使用 `--once --simulate` 也会跳过；保留账号、自动操作与允许买入预检。默认配置及两份候选池模板的关系见[模板启用](docs/site/miniqmt/autobuy.md#candidate-presets)。
 
+### 自动买入单笔额度
+
+在项目根目录 `.env` 中按需配置，单位为元：
+
+```dotenv
+AUTOBUY_POSITION_UNIT=10000
+```
+
+候选池、尾盘共振、缠论和联合选股共用此额度。不设置或留空时，使用目标账号 miniQMT 当前 `POSITION_UNIT`（包括 Web 调整后的值）；非空值必须是有限正数。修改后重启目标 miniQMT 主程序 / Flask 服务。详细边界见[额度说明](docs/site/miniqmt/autobuy.md#autobuy-position-unit)。
+
 ### 尾盘自动买入首次启用
 
 先启动目标账号 Flask 服务，在 **[2] 服务管理 → [w]** 中完成参数配置和缓存预热，再选择 [3] 模拟启动。尾盘默认 `ma20_pullback`，14:30 触发；默认全 A MA34 门禁、最低评分 50、持仓及在途买入上限 5，科创板扫描关闭。缠论与联合模式的独立门禁见[配置说明](docs/site/miniqmt/autobuy.md#sector-gates)。状态区分“模拟选中”“委托提交”“成交确认”，模拟选股不会发送买入请求。只读预热可单独运行，不需要 Web 服务。
