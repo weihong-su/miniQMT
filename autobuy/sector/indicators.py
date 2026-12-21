@@ -137,6 +137,33 @@ def clean_kline_df(df: Optional[pd.DataFrame], is_index: bool = False) -> pd.Dat
     if df is None or df.empty:
         return pd.DataFrame(columns=["date", "open", "high", "low", "close", "volume", "amount"])
 
+    columns = ["date", "open", "high", "low", "close", "volume", "amount"]
+    if (df.columns.is_unique and set(columns).issubset(df.columns)
+            and df["date"].dtype == object
+            and all(isinstance(df[col].dtype, np.dtype) and df[col].dtype.kind in "fiu"
+                    for col in columns[1:])):
+        dates = df["date"].to_numpy()
+        if (all(isinstance(value, str) and len(value) == 10 for value in dates)
+                and (dates[1:] > dates[:-1]).all()):
+            # 标准历史仍逐行验证量价；使用原生数组避免重复排序与类型转换。
+            o, h, l, c, v, amount = (df[col].to_numpy() for col in columns[1:])
+            min_vol = MIN_VALID_INDEX_VOLUME if is_index else MIN_VALID_STOCK_VOLUME
+            valid = ((o > 0.01) & (h > 0.01) & (l > 0.01) & (c > 0.01)
+                     & (v >= min_vol))
+            if (amount > MIN_VALID_AMOUNT).any():
+                valid &= amount >= MIN_VALID_AMOUNT
+            high = np.maximum(h, np.maximum(o, c))
+            low = np.minimum(l, np.minimum(o, c))
+            if (valid.all() and high.dtype == h.dtype and low.dtype == l.dtype
+                    and np.array_equal(h, high) and np.array_equal(l, low)):
+                out = df if list(df.columns) == columns else df[columns]
+                return out.reset_index(drop=True)
+            out = df.loc[valid, columns].reset_index(drop=True)
+            if not out.empty:
+                out["high"] = high[valid]
+                out["low"] = low[valid]
+            return out
+
     out = df.copy()
     if "date" not in out.columns and "datetime" in out.columns:
         out["date"] = pd.to_datetime(out["datetime"], errors="coerce").dt.strftime("%Y-%m-%d")

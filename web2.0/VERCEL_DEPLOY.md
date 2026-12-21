@@ -328,7 +328,9 @@ Vercel 仅托管浏览器页面；选股、定时预热和恢复任务在 Window
 
 尾盘参数页 [1] 的 [k]/[l]/[m] 分别配置缠论门禁、最低评分、联合门禁策略。`presets/env.sector_*.example` 是可选示例，需合并键值后正常重启服务，不会因前端部署自动生效。旧 `.env`、环境变量或恢复快照中的缠论 `off` 需迁移；仅重建 Vercel 页面不能更新 Windows 自动买入配置，步骤见[门禁升级](../docs/site/miniqmt/autobuy.md#chan-gate-upgrade)。
 
-更新后端需重启对应 Flask 和自动买入进程，前端标签更新需重新构建并部署。恢复任务仅在当前 Windows 用户登录后执行，且服从人工停止意图。详见[自动买入](../docs/site/miniqmt/autobuy.md)和[Web API](../docs/site/miniqmt/web-api.md#autobuy-protocol)。
+Flask 接口更新需重启目标 Flask；自动买入调度、预算或筛选配置更新需重启 autobuy 父进程；本次仅日线清洗函数更新会由后续新建的行情子进程加载。前端标签更新需重新构建并部署。恢复任务仅在当前 Windows 用户登录后执行，且服从人工停止意图。
+
+联合扫描的默认 300 秒上限仍受 120 秒信号时效与 20 秒提交预留限制，实际预算初始通常约 100 秒。最近选股以 Windows 状态文件中的 `last_buy_result` / `last_buy_at` 判断；顶层 `completed` 可能对应预热或维护，网页连接正常或没有成交流水不能证明扫描成功。Vercel 不承载自动买入任务，也不能通过页面刷新重跑失败时点。排查见[联合扫描预算](../docs/site/miniqmt/autobuy.md#joint-scan-timeout)，接口边界见[Web API](../docs/site/miniqmt/web-api.md#autobuy-protocol)。
 
 ### 方式 A: GitHub 自动部署（推荐）
 

@@ -629,7 +629,7 @@ miniQMT 内部统一使用 `000001.SZ` / `600036.SH` / `920118.BJ` 格式。用�
 | `AUTOBUY_ENABLE_AUTOMATIC_PREWARM` | `true` | 环境变量可关闭自动预热 |
 | `AUTOBUY_PREWARM_TIMES` / `AUTOBUY_PREWARM_CUTOFF` | `08:50,13:40,15:40` / `14:20` | 交易日缓存检查时点及盘中截止 |
 | `AUTOBUY_PREWARM_TIMEOUT_SECONDS` | `600` | 独立预热预算（秒），直接修改根 `config.py`；盘中取该值与距离 14:20 剩余时间的较小值，联合两路使用相同父预算 |
-| `SECTOR_AUTOBUY_SCAN_TIMEOUT` | `300` | 尾盘扫描配置上限（秒）；不控制预热，交易扫描还受信号剩余有效期限制 |
+| `SECTOR_AUTOBUY_SCAN_TIMEOUT` | `300` | 尾盘扫描配置上限（秒）；实际还需扣除任务已耗时间和 20 秒提交预留，初始通常约 100 秒，不控制预热 |
 | `SECTOR_AUTOBUY_SIGNAL_MAX_AGE_SECONDS` / `AUTOBUY_SUBMIT_RESERVE_SECONDS` | `120` / `20` | 信号有效期及提交预留（秒），不因扩大预热预算而放宽 |
 | `AUTOBUY_HEARTBEAT_SECONDS` / `AUTOBUY_IDLE_LOG_SECONDS` | `30` / `1800` | 状态心跳与正常等待日志间隔，二者分开 |
 | `AUTOBUY_PROGRESS_LOG_SECONDS` / `AUTOBUY_STALL_WARNING_SECONDS` | `60` / `60` | 采集进度限频与无新进度告警阈值；阶段切换和完成不省略 |
@@ -646,7 +646,9 @@ miniQMT 内部统一使用 `000001.SZ` / `600036.SH` / `920118.BJ` 格式。用�
 
 `off` 仅适用于板块共振门禁，缠论配置使用该值会校验失败；总门禁开关 `selection.enable_market_gate` 默认开启。原交易日历、当日行情、信号时效和未知委托保护保留；联合任一路采集失败或日期不一致仍使本轮失败。`both` 可分别表示选股方式或门禁模式，请按对应键区分。详细规则及三份环境预设见[独立门禁说明](autobuy.md#sector-gates)。
 
-预热预算和调度代码更新需重启 autobuy 父进程，刷新网页或只启动新行情子进程不能加载父进程修改。仅显式读取环境变量的选项支持 `.env` 覆盖，`AUTOBUY_PREWARM_TIMEOUT_SECONDS` 在根 `config.py` 中设置。
+交易扫描不超过 `min(scan.timeout_seconds, SECTOR_AUTOBUY_SIGNAL_MAX_AGE_SECONDS－任务已耗时间－AUTOBUY_SUBMIT_RESERVE_SECONDS)`；默认 300 秒上限与日志约 100 秒预算并不矛盾。预热完成也不代表最近选股成功，排查时查看 `last_buy_result`，详见[扫描预算与超时排查](autobuy.md#joint-scan-timeout)。
+
+预热预算和调度代码更新需重启 autobuy 父进程，刷新网页或只启动新行情子进程不能加载父进程修改。仅本次标准日线清洗函数更新会由后续新建的 worker 加载。仅显式读取环境变量的选项支持 `.env` 覆盖，`AUTOBUY_PREWARM_TIMEOUT_SECONDS` 在根 `config.py` 中设置。
 
 旧 `.env`、用户/系统环境变量及恢复快照中的缠论 `off` 必须迁移到支持的模式，再正常启动保存新配置；不能仅修改 `.env` 后恢复旧快照。操作见[升级已有门禁配置](autobuy.md#chan-gate-upgrade)。
 

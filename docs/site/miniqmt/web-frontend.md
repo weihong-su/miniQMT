@@ -210,7 +210,7 @@ Tushare 明确日期区间内没有新增交易数据时可记为 `no_data` / `n
 
 ## 页面标题与发布版本
 
-当前版本为 **v3.9.8（2026-12-03）**。web1.0 和 web2.0 的页面标题都使用 `%MINIQMT_RELEASE_VERSION%` 占位符，真实发布版本统一来自项目根目录的 `release_version.json`。
+当前版本为 **v3.9.9（2026-12-12）**。web1.0 和 web2.0 的页面标题都使用 `%MINIQMT_RELEASE_VERSION%` 占位符，真实发布版本统一来自项目根目录的 `release_version.json`。
 
 - web1.0：`web_server.py` 返回 `web1.0/index.html` 时注入版本号，同时给 `script.js` 和本地 `static/tailwind.min.css` 添加基于 mtime 的缓存版本参数；升级后刷新页面可核对版本
 - web2.0：`web2.0/vite.config.ts` 在 Vite 构建阶段注入版本号，更新 `release_version.json` 后需要重新执行 `npm run build`
@@ -474,6 +474,16 @@ web1.0 持仓列表中，鼠标悬停在已启动网格交易的个股复选框�
 预热使用根 `config.py` 的独立 600 秒预算 `AUTOBUY_PREWARM_TIMEOUT_SECONDS`，盘中仍在 14:20 截止；交易扫描保留 120 秒信号有效期与 20 秒提交预留。修改预算或调度代码后，按原账号、选股方式和模拟/实盘模式重启 autobuy 父进程。网页刷新和新行情子进程不能替代父进程重启。
 
 自动买入恢复任务在当前 Windows 用户登录后检查，沿用冻结账号和模式；人工停止后不会拉起。web2.0 或 Vercel 页面不承载选股调度、预热和恢复任务，保持只读。详细步骤见[常驻运行](autobuy.md#unattended-runtime)，接口边界见[来源协议](web-api.md#autobuy-protocol)。
+
+### 联合扫描超时与最近任务状态
+
+独立自动买入的运行结果在控制台 **[2] → [w] → [6]/[7]** 或 `data/.autobuy_status.json` 查看。网页账户连接正常、总开关开启或成交流水为空，都不能单独证明联合扫描已完成。
+
+- `last_buy_result.status` 与 `last_buy_at` 表示最近选股结果；顶层 `status=completed` 可能对应 `last_task_kind=prewarm` 或 `maintenance`。预热成功不能覆盖此前选股失败。
+- 默认扫描上限 300 秒还受 120 秒信号时效、已耗时间和 20 秒提交预留约束，实际初始通常约 100 秒。扫描超时表示没有完整报告，不能解释为无信号或已成交。
+- 本次仅清洗函数更新由后续新建的行情子进程加载；调度、预算及筛选配置更新仍需重启 autobuy 父进程。网页刷新与 Vercel 重部署都不能加载 Windows 父进程配置。
+
+两路完整返回后，再核对门禁、持仓与在途上限、模拟选中、委托和成交；已有持仓达到上限时可以正常零买入。详见[扫描预算与超时排查](autobuy.md#joint-scan-timeout)。
 
 ### 自动买入策略与网页开关
 

@@ -4,7 +4,7 @@
 
 当前发布版本：**v3.9.9（2026-12-12）**。本版增加 XtQuantManager 文件 IPC 后端、持久防重、HTTP 回报及控制台配置/诊断/回执入口，详见[变更日志](changelog.md)和[网关 IPC 指南](xqm/guides/file-ipc.md)。
 
-主分支更新（2026-12-21，Unreleased）：自动买入支持 `.env` 独立单笔额度，留空时沿用 miniQMT 当前配额；保留 OptA2 默认和缠论 MA5 门禁。40 组、4809 次完整软件回归全部通过。配置与边界见[自动买入](miniqmt/autobuy.md#autobuy-position-unit)。
+主分支更新（2026-12-21，Unreleased）：联合 autobuy 优化标准日线清洗，保留信号时效、提交预留和独立门禁；自动买入独立额度、OptA2 默认及缠论 MA5 门禁继续生效。40 组、4822 次完整回归通过，去重 3213 用例。配置及生效边界见[自动买入](miniqmt/autobuy.md#joint-scan-timeout)。
 
 <div class="grid cards" markdown>
 
