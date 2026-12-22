@@ -52,6 +52,10 @@ class JobCancelled(RuntimeError):
     pass
 
 
+class StatusWriteError(OSError):
+    """状态快照暂不可写；保持服务存活并暂停新增任务。"""
+
+
 class AutoBuyRuntime:
     def __init__(self, cfg, sector_cfg=None, root=None, clock=None, manual=False,
                  store=None, client=None, worker_command=None, recovering=False):
@@ -73,6 +77,7 @@ class AutoBuyRuntime:
         self.stop_event = threading.Event()
         self._heartbeat_stop = threading.Event()
         self._lock = threading.RLock()
+        self._status_write_failed = False
         self._process = None
         self._worker_progress = None
         self._context = None
@@ -111,6 +116,14 @@ class AutoBuyRuntime:
     def __enter__(self):
         self.instance_lock.acquire()
         try:
+            previous = read_json(self.status_path)
+            if (not self.manual and self.account and previous.get("account") == self.account
+                    and previous.get("base_url") == self.cfg.base_url
+                    and canonical_source(previous.get("strategy")) == canonical_source(self.cfg.strategy)
+                    and previous.get("simulation_mode") == self.cfg.simulation_mode):
+                for key in ("last_buy_result", "last_buy_at"):
+                    if key in previous:
+                        self.state[key] = previous[key]
             if self.recovering and not read_json(self.control_path).get("desired_running"):
                 raise JobCancelled("人工停止已覆盖本次恢复请求")
             self.ensure_disk()
@@ -252,7 +265,16 @@ class AutoBuyRuntime:
             self.state["updated_at"] = self.clock().isoformat()
             self.state["heartbeat_at"] = self.clock().isoformat()
             self.state["account"] = self.account
-            write_json(self.status_path, self.state)
+            try:
+                write_json(self.status_path, self.state)
+            except OSError as exc:
+                if not self._status_write_failed:
+                    logger.error("状态文件写入失败，暂停新增任务并等待重试: %s", exc)
+                self._status_write_failed = True
+                raise StatusWriteError(str(exc)) from exc
+            if self._status_write_failed:
+                logger.info("状态文件写入已恢复，继续调度并保留防重记录")
+                self._status_write_failed = False
             dependency = self.state.get("dependency")
             if dependency != previous_dependency:
                 message = DEPENDENCY_MESSAGES.get(dependency, dependency)
@@ -288,6 +310,9 @@ class AutoBuyRuntime:
                     self.publish()
                     self.log_heartbeat()
                     last_heartbeat = time.monotonic()
+            except StatusWriteError:
+                # 调度及提交前仍须成功发布状态；心跳继续尝试恢复。
+                continue
             except OSError as exc:
                 logger.error("心跳写入失败，停止新增交易: %s", exc)
                 self.request_stop()
@@ -970,10 +995,18 @@ class AutoBuyRuntime:
     def serve(self, buy_callback):
         while not self.stop_event.is_set():
             try:
+                if self._status_write_failed:
+                    self.publish()
                 self.poll(buy_callback)
+            except StatusWriteError:
+                if self.stop_requested():
+                    self.request_stop()
             except Exception as exc:
                 logger.exception("服务调度异常，保留防重状态: %s", exc)
-                self.publish(status="failed", last_error=str(exc))
+                try:
+                    self.publish(status="failed", last_error=str(exc))
+                except StatusWriteError:
+                    pass
             self.stop_event.wait(config.AUTOBUY_POLL_SECONDS)
 
     def __exit__(self, exc_type, exc, traceback):
@@ -991,6 +1024,8 @@ class AutoBuyRuntime:
                 write_json(self.control_path, {"desired_running": False})
             self.publish(phase="stopped" if normal else "failed",
                          status="stopped" if normal else "failed")
+        except StatusWriteError:
+            logger.error("退出状态暂不可写，仍释放数据库和实例锁，保留原始异常")
         finally:
             if self.store is not None:
                 self.store.close()

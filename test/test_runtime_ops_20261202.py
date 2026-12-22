@@ -395,7 +395,8 @@ class TestPremarketIpcOpenSnapshotWait(unittest.TestCase):
         with patch.object(config, "ENABLE_SIMULATION_MODE", False), \
              patch.object(config, "ENABLE_QMT_IPC_FALLBACK", True), \
              patch.object(premarket_sync, "datetime") as clock, \
-             patch.object(premarket_sync.time, "sleep") as sleep:
+             patch.object(premarket_sync, "time", Mock(wraps=time)) as local_time:
+            sleep = local_time.sleep = Mock()
             clock.now.return_value = start + timedelta(seconds=5)
             premarket_sync._wait_for_ipc_post_auction_account_snapshot(
                 pm, start, start + timedelta(minutes=5))
@@ -411,8 +412,9 @@ class TestPremarketIpcOpenSnapshotWait(unittest.TestCase):
              patch.object(config, "ENABLE_QMT_IPC_FALLBACK", True), \
              patch.object(config, "PREMARKET_IPC_OPEN_SNAPSHOT_WAIT_SECONDS", 35.0), \
              patch.object(premarket_sync, "datetime") as clock, \
-             patch.object(premarket_sync.time, "sleep") as sleep, \
+             patch.object(premarket_sync, "time", Mock(wraps=time)) as local_time, \
              patch.object(settlement_db, "take_snapshot") as take:
+            sleep = local_time.sleep = Mock()
             clock.now.side_effect = [start + timedelta(seconds=5),
                                     start + timedelta(seconds=5),
                                     start + timedelta(seconds=41)]
@@ -420,6 +422,18 @@ class TestPremarketIpcOpenSnapshotWait(unittest.TestCase):
                 pm, start, start + timedelta(minutes=5))
         self.assertEqual(sleep.call_count, 1)
         take.assert_not_called()
+
+    def test_legacy_wait_timeout_ignores_other_threads_sleep(self):
+        original = premarket_sync._wait_for_ipc_post_auction_account_snapshot
+        def concurrent_wait(*args):
+            worker = threading.Thread(target=lambda: time.sleep(0))
+            worker.start()
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive())
+            return original(*args)
+        with patch.object(premarket_sync, "_wait_for_ipc_post_auction_account_snapshot",
+                          side_effect=concurrent_wait):
+            self.test_legacy_wait_timeout_does_not_write_a_snapshot()
 
 
 class TestLogCleanupProtectionAndErrorHandling(unittest.TestCase):
