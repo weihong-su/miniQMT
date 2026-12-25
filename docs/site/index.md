@@ -2,9 +2,9 @@
 
 基于迅投 QMT API 的**无人值守量化交易系统**。
 
-当前发布版本：**v3.9.9（2026-12-12）**。本版增加 XtQuantManager 文件 IPC 后端、持久防重、HTTP 回报及控制台配置/诊断/回执入口，详见[变更日志](changelog.md)和[网关 IPC 指南](xqm/guides/file-ipc.md)。
+当前发布版本：**v2027.1 · 圣诞版（2026-12-25）**。本版发布自动买入独立额度、OptA2默认配置、缠论独立门禁、联合扫描优化及状态文件故障恢复，详见[变更日志](changelog.md)。
 
-主分支更新（2026-12-21，Unreleased）：联合 autobuy 优化标准日线清洗，保留信号时效、提交预留和独立门禁；自动买入独立额度、OptA2 默认及缠论 MA5 门禁继续生效。40 组、4822 次完整回归通过，去重 3213 用例。配置及生效边界见[自动买入](miniqmt/autobuy.md#joint-scan-timeout)。
+发布验收：40组、210次模块执行、4836次用例执行全部通过；唯一覆盖148模块、3226用例，失败/错误/跳过/加载失败均为0。配置和升级生效边界见[自动买入](miniqmt/autobuy.md#joint-scan-timeout)。
 
 <div class="grid cards" markdown>
 

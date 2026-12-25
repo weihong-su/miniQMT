@@ -201,5 +201,7 @@ class TestMiniqmtBatchCommands(unittest.TestCase):
                     if arguments == ["--version"]:
                         version = json.loads((project / "release_version.json").read_text(encoding="utf-8"))
                         self.assertIn(version["releaseVersion"], result.stdout)
+                        if version.get("releaseName"):
+                            self.assertIn(version["releaseName"], result.stdout)
                     else:
                         self.assertIn("xqm-backend", result.stdout)

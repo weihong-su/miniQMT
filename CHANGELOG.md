@@ -1,10 +1,16 @@
 # Changelog
 
-本文件记录 miniQMT 项目所有重要变更，格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer 2.0.0](https://semver.org/lang/zh-CN/)。
+本文件记录 miniQMT 项目所有重要变更，格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)。从 v2027.1 起采用年度发布编号；历史 3.x 版本沿用 [SemVer 2.0.0](https://semver.org/lang/zh-CN/)。
 
 > 本文件是 **唯一的变更记录源**。文档站 `/changelog/` 页面通过 `include-markdown` 引用本文件，请在此处直接编辑。
 
 ## [Unreleased]
+
+暂无待发布变更。
+
+## [2027.1] - 2026-12-25
+
+**版本代号：圣诞版**。本版汇总 v3.9.9 后的自动买入、缓存、状态恢复及交易诊断修正；版本文件、控制台和文档统一升级，交易模式与保护参数不变。
 
 ### Added
 
@@ -20,6 +26,8 @@
 
 ### Fixed
 
+- 状态文件原子替换持续失败时，暂停新增任务、按既有周期重试，写回成功后恢复调度；异常报告及退出收尾不再因状态写入失败掩盖原始故障。同账号、地址、策略和模式重启后保留最近买入结果，继续使用数据库防重。
+- 盘前等待测试将时间模拟限定在模块本地，加入无关后台线程干扰验证，保留原睡眠次数及不写快照断言。
 - 优化联合 autobuy 标准日线的重复清洗开销，保留量价过滤、高低价修正、数值类型与缓存隔离；默认约 100 秒扫描预算、120 秒信号时效和 20 秒提交预留不变，后续新建行情子进程加载修复。
 - 缠论门禁默认与缺省回退改为 `miniqmt_ma5`，配置及控制台拒绝 `off`，同步联合/缠论预设。旧配置需迁移后正常重启，恢复快照不静默覆盖。
 - Tushare 个股历史及候选池指标按日期升序计算；个股复权因子可用时调整开高低收，不可用时保留原价。
@@ -29,11 +37,13 @@
 ### Documentation
 
 - 补充联合扫描预算、超时排障、最近买入与后台任务状态的区别，以及父进程配置更新和行情子进程代码更新的生效边界；同步项目、Web1.0、Web2.0 部署和在线说明。
-- 更新 OptA2 默认值、模板启用、尾盘独立门禁、Web 开关与配置边界及当前主分支测试统计；发布版本仍为 v3.9.9，软件补丁记为 Unreleased。
+- 更新 OptA2 默认值、模板启用、尾盘独立门禁、Web 开关与配置边界及当前主分支测试统计；上述补丁统一纳入 v2027.1 圣诞版，历史验收日期和统计仍分别保留。
 - 同步项目总览、快速入门、开发指引、模块说明，以及 Web1.0、在线自动买入、Web 前端、配置、无人值守和测试文档；明确预热与扫描预算、模拟选中与成交的区别及父进程重启要求。
 
 ### Tests
 
+- 2026-12-25 圣诞版发布验收：隔离模拟环境重新执行全部分组及 fast，40 组、210 次模块执行、4836 次用例执行全部通过；唯一覆盖 148 模块、3226 用例，失败/错误/跳过/加载失败均为 0，比 v3.9.9 的 4513 次增加 323 次。控制台中文代号、Web 页面版本、严格文档构建和旧会话缓存升级另行核验。见[发布报告](https://github.com/weihong-su/miniQMT/blob/v2027.1/docs/plans/release_v2027.1_report_20261225.md)。
+- 2026-12-22 状态恢复新增 12 项回归，覆盖真实 Windows 读锁、持续占用、恢复、异常退出、人工停止与交易防重；盘前测试隔离修正另有并发干扰验证。
 - 2026-12-21 联合扫描清洗及文档同步完整回归：40 组、209 次模块执行、4822 次用例执行全部通过，去重 147 模块、3213 用例，失败/错误/跳过/加载失败均为 0。新增 13 项验证数值等价、缓存隔离、完整两路结果与原扫描预算；真实缠论离线基准在计入 80 秒模拟前置耗时后为 95.31 秒，不代表未来网络耗时上限。见[本轮验收](https://github.com/weihong-su/miniQMT/blob/main/docs/plans/autobuy_joint_timeout_report_20261221.md)。
 - 2026-12-21 自动买入独立额度完整回归：40 组、208 次模块执行、4809 次用例执行全部通过，去重 146 模块、3200 用例，失败/错误/跳过/加载失败均为 0；相关六模块专项 337 项通过，与完整回归不累加。新增 10 项验证独立额度、当前配额回退、无效值拒绝和防重/手动买入边界。见[本轮验收](https://github.com/weihong-su/miniQMT/blob/main/docs/plans/autobuy_position_unit_report_20261221.md)。
 - 2026-12-21 缠论门禁补丁完整回归：40 组、208 次模块执行、4797 次用例执行全部通过，去重 146 模块、3190 用例，失败/错误/跳过/加载失败均为 0。门禁专项 15 项，包含有候选时阻断提交、旧快照拒绝和无效输入不写配置。见[本轮验收](https://github.com/weihong-su/miniQMT/blob/main/docs/plans/chan_market_gate_patch_report_20261221.md)。
@@ -1323,7 +1333,9 @@
 - 模拟交易模式（无需 QMT 即可验证策略）
 - 回归测试框架基础设施
 
-[Unreleased]: https://github.com/weihong-su/miniQMT/compare/v3.9.8...HEAD
+[Unreleased]: https://github.com/weihong-su/miniQMT/compare/v2027.1...HEAD
+[2027.1]: https://github.com/weihong-su/miniQMT/compare/v3.9.9...v2027.1
+[3.9.9]: https://github.com/weihong-su/miniQMT/compare/v3.9.8...v3.9.9
 [3.9.8]: https://github.com/weihong-su/miniQMT/compare/v3.9.7...v3.9.8
 [3.9.7]: https://github.com/weihong-su/miniQMT/compare/v3.9.6...v3.9.7
 [3.9.6]: https://github.com/weihong-su/miniQMT/compare/v3.9.5...v3.9.6

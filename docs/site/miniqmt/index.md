@@ -2,9 +2,9 @@
 
 基于迅投 QMT API 的**无人值守量化交易系统**，集成自动化交易策略执行、智能持仓管理、动态止盈止损和网格交易。
 
-当前发布版本：**v3.9.9（2026-12-12）**。主要变更见[版本日志](../changelog.md)，HTTP 网关接入见[网关 IPC](../xqm/guides/file-ipc.md)，长期运行维护见[无人值守运行](unattended.md#runtime-retention)。
+当前发布版本：**v2027.1 · 圣诞版（2026-12-25）**。主要变更见[版本日志](../changelog.md)，HTTP网关接入见[网关IPC](../xqm/guides/file-ipc.md)，长期运行维护见[无人值守运行](unattended.md#runtime-retention)。
 
-主分支更新（2026-12-21，Unreleased）：联合 autobuy 优化标准日线清洗，保留信号时效、提交预留和独立门禁；自动买入独立额度、OptA2 默认及缠论 MA5 门禁继续生效。40 组、4822 次完整回归通过，去重 3213 用例。配置及生效边界见[自动买入](autobuy.md#joint-scan-timeout)。
+本版发布独立买入额度、OptA2默认、缠论独立门禁、联合扫描清洗及状态写入恢复。完整回归40组、4836次执行通过；唯一覆盖3226用例。配置及升级说明见[自动买入](autobuy.md#joint-scan-timeout)。
 
 ## 核心特性
 

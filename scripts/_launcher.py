@@ -2842,7 +2842,9 @@ def cmd_xttrader_config(_args) -> int:
 # ---------------------------------------------------------------------------
 def _console_release_version():
     try:
-        return json.loads((PROJECT_ROOT / "release_version.json").read_text(encoding="utf-8"))["releaseVersion"]
+        release = json.loads((PROJECT_ROOT / "release_version.json").read_text(encoding="utf-8"))
+        name = release.get("releaseName", "")
+        return release["releaseVersion"] + (f" · {name}" if name else "")
     except (OSError, ValueError, KeyError):
         return "未标记版本"
 
