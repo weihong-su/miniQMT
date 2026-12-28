@@ -366,8 +366,13 @@ class TestGridOrderCallbackMece(GridMeceRegressionBase):
         self.assertEqual(order['status'], 'partial_filled_canceled')
         self.assertEqual(order['filled_volume'], 100)
         self.assertNotIn('ORDER_PART_CANCEL', self.manager.pending_grid_orders)
-        # 新语义：部分成交未落账，buy_count 仍为 0
-        self.assertEqual(session.buy_count, 0)
+        # 部撤终态先将已确认成交聚合入账，不能清掉pending后丢失这100股。
+        self.assertEqual(session.buy_count, 1)
+        self.assertEqual(session.total_buy_volume, 100)
+        trades = self.db.get_grid_trades(session.id)
+        self.assertEqual(len(trades), 1)
+        self.assertEqual(trades[0]['volume'], 100)
+        self.assertAlmostEqual(trades[0]['amount'], 1000.0)
 
     def test_terminal_callback_updates_historical_order_even_not_in_memory(self):
         session = self.make_session()

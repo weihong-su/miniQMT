@@ -834,15 +834,20 @@ class GridTradingManager:
 
     def _callback_matches_order(self, callback, context):
         """回报有身份字段时严格校验，缺失字段要求唯一匹配。"""
-        code = self._get_attr_or_key(callback, ('stock_code', 'm_strInstrumentID'))
+        code = self._record_stock_code(callback)
         if code and self._normalize_code(code) != self._normalize_code(context['stock_code']):
             return False
-        when = self._get_attr_or_key(callback, ('order_time', 'm_nOrderTime', 'traded_time'))
+        account = self._get_attr_or_key(callback, ('account_id', '资金账号'))
+        expected_account = config.ACCOUNT_CONFIG.get('account_id')
+        if account and expected_account and str(account) != str(expected_account):
+            return False
+        when = self._get_attr_or_key(
+            callback, ('order_time', 'm_nOrderTime', 'traded_time', '报单时间', '成交时间'))
         formatted = format_order_time(when)
         submitted = context.get('created_at') or context.get('submitted_at')
         if formatted and submitted and formatted[:10] != grid_order_date(submitted):
             return False
-        side = self._get_attr_or_key(callback, ('order_type',))
+        side = self._get_attr_or_key(callback, ('order_type', '委托类型'))
         if side in (23, 24) and ('BUY' if side == 23 else 'SELL') != context.get('side'):
             return False
         return True
@@ -1154,10 +1159,17 @@ class GridTradingManager:
         closed = 0
         for order_id in order_ids:
             matched_order = None
+            with self.lock:
+                pending = self.pending_grid_orders.get(str(order_id))
             for order in broker_orders:
-                if self._record_order_id(order) == str(order_id):
-                    matched_order = order
-                    break
+                if self._record_order_id(order) != str(order_id):
+                    continue
+                # 累计补记也先核对原始行，跨日复用号码不能冒认成本日成交。
+                if pending and not self._callback_matches_order(order, pending):
+                    self._audit_order_conflict(order_id, '对账委托身份不匹配')
+                    continue
+                matched_order = order
+                break
             if matched_order is None:
                 continue
 
@@ -2757,10 +2769,9 @@ class GridTradingManager:
         全部成交后一次性落账：写一条聚合 grid_trades + 一条 trade_records + 重建一次网格。
         避免 QMT 拆单（如 1300 股拆成 12 笔部分成交）导致重复落账和统计失真。
         """
-        order_id = self._get_attr_or_key(trade, ('order_id', 'm_strOrderID', 'order_sys_id'))
-        if order_id is None:
+        order_id = self._record_order_id(trade)
+        if not order_id:
             return False
-        order_id = str(order_id)
 
         with self.lock:
             pending = self.pending_grid_orders.get(order_id)
@@ -2780,10 +2791,10 @@ class GridTradingManager:
                 self._audit_order_conflict(order_id, '成交回报身份不匹配')
                 return False
 
-            price = self._get_attr_or_key(trade, ('traded_price', 'm_dPrice', 'price'))
-            volume = self._get_attr_or_key(trade, ('traded_volume', 'm_nVolume', 'volume'))
-            stock_code = self._get_attr_or_key(trade, ('stock_code', 'm_strInstrumentID'), pending['stock_code'])
-            raw_trade_id = self._get_attr_or_key(trade, ('trade_id', 'traded_id', 'm_strTradeID'))
+            price = self._get_attr_or_key(trade, ('traded_price', 'm_dPrice', 'price', '成交均价'))
+            volume = self._get_attr_or_key(trade, ('traded_volume', 'm_nVolume', 'volume', '成交数量'))
+            stock_code = self._record_stock_code(trade) or pending['stock_code']
+            raw_trade_id = self._record_trade_id(trade)
             commission = self._get_attr_or_key(trade, ('commission', 'm_dComssion', 'm_dCommission'))
 
             try:
@@ -2917,16 +2928,10 @@ class GridTradingManager:
 
     def handle_order_callback(self, order, defer_reorder: bool = False) -> bool:
         """处理网格委托状态回报，撤单/废单/拒单时清理 pending 委托"""
-        order_id = self._get_attr_or_key(order, ('order_id', 'm_strOrderSysID', 'order_sys_id'))
-        if order_id is None:
+        order_id = self._record_order_id(order)
+        if not order_id:
             return False
-        order_id = str(order_id)
-
-        status = self._get_attr_or_key(order, ('order_status', 'm_nOrderStatus', 'status'))
-        try:
-            status = int(status)
-        except (TypeError, ValueError):
-            return False
+        status = self._record_status(order)
 
         terminal_status_map = {
             53: 'partially_canceled',
@@ -2943,8 +2948,9 @@ class GridTradingManager:
                 db_order = None
                 try:
                     if hasattr(self.db, 'get_grid_order'):
-                        code = self._get_attr_or_key(order, ('stock_code', 'm_strInstrumentID'))
-                        when = format_order_time(self._get_attr_or_key(order, ('order_time', 'm_nOrderTime')))
+                        code = self._record_stock_code(order)
+                        when = format_order_time(self._get_attr_or_key(
+                            order, ('order_time', 'm_nOrderTime', '报单时间')))
                         scope = {}
                         if code:
                             scope['stock_code'] = code
@@ -3001,14 +3007,40 @@ class GridTradingManager:
 
             filled_volume = int(pending.get('filled_volume') or 0)
             requested_volume = int(pending.get('requested_volume') or 0)
+            if self._record_traded_volume(order) > filled_volume:
+                self._audit_order_conflict(order_id, '终态回报仍有成交未确认，保留pending', status)
+                return False
             new_status = terminal_status_map[status]
-            if status == 53 and filled_volume > 0:
+            if status in (53, 54) and 0 < filled_volume < requested_volume:
                 new_status = 'partial_filled_canceled'
             elif status == 54 and filled_volume >= requested_volume > 0:
                 new_status = 'filled'
 
+            session = self._find_session_by_id(pending.get('session_id'))
+            if 0 < filled_volume < requested_volume:
+                # 部撤先聚合已确认的真实分笔，成功入账后才能释放pending与预占。
+                amount = float(pending.get('filled_amount') or 0.0)
+                if not session or amount <= 0:
+                    self._audit_order_conflict(order_id, '部撤缺少会话或成交金额，保留pending', status)
+                    return False
+                fill_ids = sorted(pending.get('confirmed_trade_ids') or [])
+                deal_meta = {
+                    **self._build_deal_meta_from_trade(
+                        order, order_id, time_source=settlement_db.TIME_SOURCE_RECONCILE),
+                    'fills': len(fill_ids) or 1, 'fill_ids': ','.join(fill_ids),
+                }
+                if not self._record_confirmed_grid_trade_with_order(
+                        session=session,
+                        signal=dict(pending['signal'], order_trading_date=grid_order_date(pending['created_at'])),
+                        side=pending['side'], price=amount / filled_volume,
+                        volume=filled_volume, trade_id=order_id, order_id=order_id,
+                        order_updates={'status': new_status, 'filled_volume': filled_volume,
+                                       'filled_amount': amount, 'last_error': f'order terminal status {status}'},
+                        commission=pending.get('filled_total_commission'), deal_meta=deal_meta):
+                    return False
+
             try:
-                if hasattr(self.db, 'update_grid_order'):
+                if not (0 < filled_volume < requested_volume) and hasattr(self.db, 'update_grid_order'):
                     self._update_grid_order(order_id, {
                         'status': new_status,
                         'filled_volume': filled_volume,
@@ -3019,7 +3051,6 @@ class GridTradingManager:
                 logger.error(f"[网格] 更新委托终态失败 委托号={order_id}, err={db_err}")
                 return False
 
-            session = self._find_session_by_id(pending.get('session_id'))
             is_rejected = (status == 57 and filled_volume == 0)
             if is_rejected:
                 # 废单未成交：清掉提交时写入的冷却，避免白等 GRID_*_COOLDOWN 秒

@@ -142,7 +142,7 @@ v3.9.0 起，清仓类信号包括 `take_profit_full`（全仓止盈）与 `stop
 默认 `True`。实盘网格下单成功后**不立即更新网格统计**，而是先把委托登记为「待确认」（`_register_pending_grid_order`，持久化到 `grid_orders` 表），等真正的成交回报 `handle_deal_callback` 到达后才落账并重建网格中心价。
 
 - **幂等保护**：按 `trade_id` 去重，并检查 `grid_trades` 是否已落账，避免重复回报导致重复统计
-- **部分成交聚合**：部分成交阶段只累积填充量（`filled_volume`/`filled_amount`/`filled_weighted_price_sum`）并更新 `grid_orders` 状态，**不写** `grid_trades` 和 `trade_records`，不重建网格。待全部成交后一次性聚合落账：1条 `grid_trades`（加权均价）+ 1条 `trade_records` + 1次 `_rebuild_grid`。避免 QMT 拆单（如 1300 股拆成 12 笔）产生重复落账和统计失真
+- **部分成交聚合**：部分成交阶段只累积填充量（`filled_volume`/`filled_amount`/`filled_weighted_price_sum`）并更新 `grid_orders` 状态，**不写** `grid_trades` 和 `trade_records`，不重建网格。待全部成交，或撤单终态确认已成交部分后一次性聚合落账：1条 `grid_trades`（加权均价）+ 1条 `trade_records` + 1次 `_rebuild_grid`。避免 QMT 拆单（如 1300 股拆成 12 笔）产生重复落账和统计失真
 - **事务落账**：`_record_confirmed_grid_trade_with_order` 在单个事务内同时更新 `grid_trades`（成交明细）、`grid_trading_sessions`（会话统计）、`grid_orders`（委托状态）、`grid_lots`/`grid_lot_matches`（账本）
 - **普通成交流水延迟写入**：实盘网格委托阶段不写 `trade_records`，只保留 `grid_orders`；收到真实成交回报后再使用券商成交 ID 同步写入 `grid_trades`、LIFO 账本和 `trade_records`，避免 Web 交易记录出现 `ORDER_xxx` 假成交
 
@@ -190,6 +190,10 @@ v3.9.0 起，清仓类信号包括 `take_profit_full`（全仓止盈）与 `stop
 2. 查询券商当日**委托**，对已成交但本地未落账的委托合成成交回报补记，对终态委托关闭
 
 这也是实盘成交回调缺失时的兜底确认路径。无论底层使用 miniQMT 直连、大QMT 文件 IPC，还是大QMT RPC，网格实盘流水都必须等成交确认后才写 `trade_records`，避免把仅提交成功、后续被拒单或撤单的委托展示成真实成交。
+
+文件 IPC 查询返回的“订单编号、委托状态、证券代码、报单时间、委托类型”和成交字段，与英文回调使用同一套身份核对及处理逻辑。身份匹配的已撤（54）或废单（57）终态可以释放 pending、资金预占和追踪器等待；停止中的会话随后完成停止。部分成交后撤单先聚合已确认成交入账，失败时保留 pending。若终态报告的成交数量大于本地已确认数量，继续等待成交证据，不按零成交关闭。
+
+“撤单请求等待终态超时”表示尚未确认撤单完成；60秒只触发告警，不能据此把未知委托改为已撤。更新相关代码后需要重启账号进程；应保留当前数据库和 IPC 回执，让启动对账核对真实终态，避免用旧数据库覆盖当日新成交。
 
 **对手方预留（reserve）**：下单计划生成时会扣除「待成交委托」占用的资金（买）和持仓（卖），防止锁外下单窗口期重复下单导致超额。
 
