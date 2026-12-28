@@ -348,6 +348,7 @@
       "modules": [
         "test.test_qmt_ipc_trader",
         "test.test_qmt_ipc_executor",
+        "test.test_ipc_native_query_20261228",
         "test.test_qmt_ipc_position_manager_integration",
         "test.test_ipc_startup_race",
         "test.test_ipc_full_chain",

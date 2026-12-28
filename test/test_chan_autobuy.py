@@ -97,6 +97,38 @@ class TestChanAlgorithm(unittest.TestCase):
         bars.loc[len(bars)-1,"open"] = bars.iloc[-1]["close"]+1
         self.assertFalse(evaluate_chan_f6b_today("000001", bars, cfg)["hit"])
 
+    def test_f6b_avoids_unused_bollinger_calculation(self):
+        from autobuy.sector.chan import evaluate_chan_f6b_today
+        from autobuy.sector.vendor.chan_py.Math.BOLL import BollModel
+        with patch.object(BollModel, "add", side_effect=AssertionError("F6b 不使用布林带")):
+            value = evaluate_chan_f6b_today(
+                "000001", frame().iloc[:309], AppConfig(settings()).chan_f6b)
+        self.assertTrue(value["hit"])
+
+    def test_all_signal_fields_equal_with_original_bollinger_metrics(self):
+        from autobuy.sector.chan import evaluate_chan_f6b_today
+        from autobuy.sector.vendor.chan_py.KLine.KLine_Unit import CKLine_Unit
+        from autobuy.sector.vendor.chan_py.Math.BOLL import BollModel
+        original = CKLine_Unit.set_metric
+        def with_bollinger(klu, models):
+            # 还原原版附带指标，逐字段核对真实双快照结果。
+            if not any(isinstance(model, BollModel) for model in models):
+                models.append(BollModel())
+            return original(klu, models)
+        cfg = AppConfig(settings()).chan_f6b
+        bars = frame()
+        for size in (308, 309, 310, 350, 400):
+            for strict in (False, True):
+                cfg.bi_strict = strict
+                with self.subTest(size=size, strict=strict):
+                    sample = bars.iloc[:size].copy()
+                    untouched = sample.copy(deep=True)
+                    actual = evaluate_chan_f6b_today("000001", sample, cfg)
+                    with patch.object(CKLine_Unit, "set_metric", with_bollinger):
+                        expected = evaluate_chan_f6b_today("000001", sample, cfg)
+                    self.assertEqual(actual, expected)
+                    pd.testing.assert_frame_equal(sample, untouched)
+
     def test_real_engine_imports_are_namespaced_on_python39(self):
         from autobuy.sector.vendor.chan_py.Chan import CChan
         from autobuy.sector.vendor.chan_py.Common.CEnum import KL_TYPE

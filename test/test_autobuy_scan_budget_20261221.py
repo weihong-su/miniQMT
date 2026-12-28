@@ -26,7 +26,9 @@ NOW = datetime(2026, 12, 21, 14, 30)
 
 
 # 固定优化前规则作为数值基准，覆盖脏数据回退与快速路径的等价性。
-def reference_clean(df: Optional[pd.DataFrame], is_index: bool = False) -> pd.DataFrame:
+# 兼容只读调用参数，性能对照仍始终执行优化前的独立复制与清洗。
+def reference_clean(df: Optional[pd.DataFrame], is_index: bool = False, *,
+                    _copy_result: bool = True) -> pd.DataFrame:
 
     if df is None or df.empty:
         return pd.DataFrame(columns=["date", "open", "high", "low", "close", "volume", "amount"])
@@ -87,6 +89,7 @@ class TestCleaningEquivalence(unittest.TestCase):
     def test_valid_sorted_history_and_extra_columns(self):
         frame = sample_frame()
         frame["unused"] = "保留输入"
+        frame.index = np.arange(len(frame)) * 2 + 100
         self.check_frame(frame)
 
     def test_volume_and_amount_boundaries(self):
@@ -132,6 +135,36 @@ class TestCleaningEquivalence(unittest.TestCase):
         self.check_frame(frame)
         frame["date"] = frame["date"].astype("string")
         self.check_frame(frame)
+
+    def test_every_signal_field_matches_frozen_formula_results(self):
+        path = Path(__file__).parent / "fixtures" / "pullback_formula_20261228.json"
+        records = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(len(records), 32)
+        for row in records:
+            count, seed = row["count"], row["seed"]
+            frame = sample_frame().iloc[np.arange(count) % 80].reset_index(drop=True)
+            frame["date"] = pd.bdate_range(end=NOW.date(), periods=count).strftime("%Y-%m-%d")
+            if seed:
+                rng = np.random.RandomState(seed)
+                for column in ("open", "high", "low", "close", "volume", "amount"):
+                    frame[column] *= rng.uniform(0.2, 2.0, count)
+            with self.subTest(count=count, seed=seed, projection=row["projection"]):
+                actual = evaluate_pullback_signal(frame, NOW,
+                    enable_intraday_volume_projection=row["projection"])
+                self.assertEqual(actual, row["expected"])
+
+    def test_clean_result_preserves_metadata_and_owned_arrays(self):
+        frame = sample_frame()
+        frame.columns.name = "日线字段"
+        frame.attrs["source"] = "测试缓存"
+        frame.flags.allows_duplicate_labels = False
+        expected = reference_clean(frame)
+        actual = clean_kline_df(frame)
+        assert_frame_equal(actual, expected)
+        self.assertEqual(actual.attrs, expected.attrs)
+        self.assertEqual(actual.flags, expected.flags)
+        for column in frame.columns:
+            self.assertFalse(np.shares_memory(actual[column].values, frame[column].values))
 
     def test_result_does_not_alias_cached_history(self):
         frame = sample_frame()

@@ -25,7 +25,7 @@ IPC 账号不要求 qmt_path。根目录必须与生产端一致，实际共享�
 
 ## 启动顺序
 
-1. 两端更新到同一份仓库代码；大 QMT 内加载更新后的 QMT_trade_executor.py，生产端诊断版本为 2026.12.12.1。
+1. 两端更新到同一份仓库代码；大 QMT 内加载更新后的 QMT_trade_executor.py，生产端诊断版本为 2026.12.28.1。
 2. 网关配置建议使用 rate_limit=600；初次验证设置 enable_stop_profit=false，并通过 XQM_API_TOKEN 环境变量配置令牌。
 3. 使用 `python -m xtquant_manager` 启动独立网关。也可在主程序内嵌启动，账号后端字段同样生效。
 4. 网关会先创建账号 config.json；即使生产端尚未启动，也能据此发现账号。初次未连接不会被当作空仓。

@@ -132,7 +132,7 @@ AUTOBUY_POSITION_UNIT=10000
 .\miniqmt.bat xqm-request --account SIM_ACCOUNT --request-id ORIGINAL_REQUEST_ID
 ```
 
-先更新大 QMT 执行器至 2026.12.12.1，再使用模拟账号验证；完整步骤见[网关 IPC 指南](docs/site/xqm/guides/file-ipc.md)。
+先更新大 QMT 执行器至 2026.12.28.1，再使用模拟账号验证；完整步骤见[网关 IPC 指南](docs/site/xqm/guides/file-ipc.md)。
 
 ### IPC 模式首次核对
 
@@ -222,6 +222,14 @@ python test/run_integration_regression_tests.py --all --verbose        # 详细�
 测试报告：`test/integration_test_report.md`
 
 当前发布版本为 **v2027.1 · 圣诞版（2026-12-25）**。发布前在虚拟账号、模拟模式的隔离源码副本重新执行 `--all-with-fast`：**40组、210次模块执行、4836次用例执行全部通过，失败、错误、跳过和模块加载失败均为0**；唯一覆盖148模块、3226用例。执行次数包含fast与跨组重复，不等同于唯一用例数或源码覆盖率。详见[发布验收](docs/plans/release_v2027.1_report_20261225.md)。
+
+2026-12-28 主分支补丁最终验收：**40 组、212 次模块执行、4881 次用例执行全部通过；去重覆盖 150 个模块、3271 个用例，失败、错误、跳过和加载失败均为 0**。推荐在隔离源码副本运行完整分组，避免测试操作实际账号数据库：
+
+```powershell
+python test/run_ipc_audit.py --grouped-regression --output logs/full_regression
+```
+
+部署边界、性能及详细结果见[本轮验收报告](docs/plans/ipc_joint_regression_report_20261228.md)。
 
 ### 单个测试文件
 

@@ -132,7 +132,8 @@ def get_intraday_volume_multiplier(now_dt: datetime) -> float:
         return 4.0
     return min(4.0, max(1.0, 240.0 / elapsed))
 
-def clean_kline_df(df: Optional[pd.DataFrame], is_index: bool = False) -> pd.DataFrame:
+def clean_kline_df(df: Optional[pd.DataFrame], is_index: bool = False, *,
+                   _copy_result: bool = True) -> pd.DataFrame:
 
     if df is None or df.empty:
         return pd.DataFrame(columns=["date", "open", "high", "low", "close", "volume", "amount"])
@@ -156,6 +157,9 @@ def clean_kline_df(df: Optional[pd.DataFrame], is_index: bool = False) -> pd.Dat
             low = np.minimum(l, np.minimum(o, c))
             if (valid.all() and high.dtype == h.dtype and low.dtype == l.dtype
                     and np.array_equal(h, high) and np.array_equal(l, low)):
+                # 内部只读计算复用已验证的输入，公开清洗结果仍独立复制。
+                if not _copy_result:
+                    return df
                 out = df if list(df.columns) == columns else df[columns]
                 return out.reset_index(drop=True)
             out = df.loc[valid, columns].reset_index(drop=True)
@@ -204,7 +208,7 @@ def project_intraday_volume(
     enable_projection: bool = True,
 ) -> Tuple[np.ndarray, float]:
 
-    v = df["volume"].values.astype(np.float64).copy()
+    v = df["volume"].values.astype(np.float64, copy=True)
     if not enable_projection or now_dt is None or len(df) == 0:
         return v, 1.0
     today_str = now_dt.strftime("%Y-%m-%d")
@@ -224,7 +228,8 @@ def evaluate_pullback_signal(
     already_clean: bool = False,
 ) -> Dict[str, Any]:
 
-    clean = df if (already_clean and df is not None) else clean_kline_df(df, is_index=is_index)
+    clean = df if (already_clean and df is not None) else clean_kline_df(
+        df, is_index=is_index, _copy_result=False)
     n = len(clean)
     if n < 65:
         return {
@@ -235,21 +240,23 @@ def evaluate_pullback_signal(
             "is_bull_trend": False,
         }
 
-    o = clean["open"].values.astype(np.float64)
-    h = clean["high"].values.astype(np.float64)
-    l = clean["low"].values.astype(np.float64)
-    c = clean["close"].values.astype(np.float64)
+    o = clean["open"].values.astype(np.float64, copy=False)
+    h = clean["high"].values.astype(np.float64, copy=False)
+    l = clean["low"].values.astype(np.float64, copy=False)
+    c = clean["close"].values.astype(np.float64, copy=False)
     v, vol_mult = project_intraday_volume(
         clean, now_dt=now_dt, enable_projection=enable_intraday_volume_projection
     )
     last_date = str(clean["date"].iloc[-1])
 
     i = n - 1
-    ma8_now = float(np.mean(c[i - 7 : i + 1]))
-    ma8_p1 = float(np.mean(c[i - 8 : i]))
-    ma20_now = float(np.mean(c[i - 19 : i + 1]))
+    ma8_now = float(c[i - 7 : i + 1].mean())
+    ma8_p1 = float(c[i - 8 : i].mean())
+    ma20_now = float(c[i - 19 : i + 1].mean())
 
-    cs_c = np.cumsum(np.insert(c, 0, 0.0))
+    cs_c = np.empty(n + 1, dtype=np.float64)
+    cs_c[0] = 0.0
+    np.cumsum(c, out=cs_c[1:])
     ma34_tail12 = (cs_c[i - 10 : i + 2] - cs_c[i - 44 : i - 32]) / 34.0
     ma34_now = float(ma34_tail12[-1])
     ma34_p1 = float(ma34_tail12[-2])
@@ -257,18 +264,19 @@ def evaluate_pullback_signal(
     ma34_p3 = float(ma34_tail12[-4])
     ma34_p5 = float(ma34_tail12[-6])
 
-    v15_now = float(np.mean(v[i - 14 : i + 1]))
-    v60_now = float(np.mean(v[i - 59 : i + 1]))
+    v15_now = float(v[i - 14 : i + 1].mean())
+    v60_now = float(v[i - 59 : i + 1].mean())
 
-    c_prev = np.roll(c, 1)
+    c_prev = np.empty_like(c)
     c_prev[0] = c[0]
+    c_prev[1:] = c[:-1]
     tr_tail14 = np.maximum(
         np.maximum(h[i - 13 : i + 1] - l[i - 13 : i + 1], np.abs(c_prev[i - 13 : i + 1] - h[i - 13 : i + 1])),
         np.abs(c_prev[i - 13 : i + 1] - l[i - 13 : i + 1]),
     )
-    atr14_now = float(np.mean(tr_tail14))
+    atr14_now = float(tr_tail14.mean())
 
-    if any(np.isnan([ma8_now, ma8_p1, ma20_now, ma34_now, ma34_p3, ma34_p5, v15_now, v60_now, atr14_now])):
+    if np.isnan([ma8_now, ma8_p1, ma20_now, ma34_now, ma34_p3, ma34_p5, v15_now, v60_now, atr14_now]).any():
         return {
             "valid": False,
             "reason": "nan_indicators",
@@ -285,22 +293,22 @@ def evaluate_pullback_signal(
     is_bull_trend = bool(ma8_up and ma34_up and bull_align and (c[i] >= ma20_now * 0.98))
 
     v_ratio_15_60 = float(v15_now / max(v60_now, 1e-9))
-    hhv_v12 = float(np.max(v[i - 11 : i + 1]))
+    hhv_v12 = float(v[i - 11 : i + 1].max())
     min_v2 = float(min(v[i], v[i - 1]))
     vol_shrink_ratio = float(min_v2 / max(hhv_v12, 1e-9))
     vol_ok = bool((v60_now > 0) and (v_ratio_15_60 >= 1.25) and (vol_shrink_ratio < 0.70))
 
     seg_h15 = h[i - 14 : i + 1]
-    hh15 = float(np.max(seg_h15))
-    pk_bar = int(np.argmax(seg_h15[::-1]))
-    ll25 = float(np.min(l[i - 24 : i + 1]))
+    hh15 = float(seg_h15.max())
+    pk_bar = int(seg_h15[::-1].argmax())
+    ll25 = float(l[i - 24 : i + 1].min())
     surge_pct = float(hh15 / max(ll25, 1e-9) - 1.0)
     surge_atr = float((hh15 - ll25) / max(atr14_now, 1e-9))
-    max_bias34_12 = float(np.max(h[i - 11 : i + 1] / np.maximum(ma34_tail12, 1e-9) - 1.0))
+    max_bias34_12 = float((h[i - 11 : i + 1] / np.maximum(ma34_tail12, 1e-9) - 1.0).max())
 
     pb_low = float(1.0 - l[i] / max(hh15, 1e-9))
     pb_close = float(1.0 - c[i] / max(hh15, 1e-9))
-    down_5 = int(np.sum((c[i - 4 : i + 1] < c_prev[i - 4 : i + 1]) | (c[i - 4 : i + 1] < o[i - 4 : i + 1])))
+    down_5 = int(((c[i - 4 : i + 1] < c_prev[i - 4 : i + 1]) | (c[i - 4 : i + 1] < o[i - 4 : i + 1])).sum())
 
     dist_ma20 = float(c[i] / max(ma20_now, 1e-9) - 1.0)
     candle_pos = float((c[i] - l[i]) / max(h[i] - l[i], 1e-6))

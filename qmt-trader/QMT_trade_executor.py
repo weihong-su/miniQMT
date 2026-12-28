@@ -75,7 +75,7 @@ _LOG_LOCK = threading.Lock()
 _EXPORT_LOCK = threading.Lock()
 _EXPORT_STATE = {}
 _EXECUTOR_STARTED_AT = datetime.now().isoformat()
-_EXECUTOR_VERSION = "2026.12.12.1"
+_EXECUTOR_VERSION = "2026.12.28.1"
 
 
 def _rotate_log(path):
@@ -793,17 +793,63 @@ def _native_details(acc, kind):
     reader = _get_vba_reader()
     if not callable(reader) or threading.current_thread() is not threading.main_thread():
         raise RuntimeError("native query requires QMT main thread")
-    rows = reader(acc["account_id"], acc.get("account_type", "STOCK"), kind)
-    if rows is None:
-        raise RuntimeError("native %s query returned None" % kind)
-    return rows
+    empty = None
+    last_error = "native %s query returned None" % kind
+    for style, args in _vba_arg_candidates(
+            acc["account_id"], acc.get("account_type", "STOCK"), kind.upper(), kind.lower()):
+        try:
+            rows = reader(*args)
+            if rows is None:
+                continue
+            if rows:
+                _VBA_QUERY_STYLE[str(acc["account_id"])] = style
+                return rows
+            empty = rows
+        except Exception as error:
+            last_error = "native %s query failed: %s" % (kind, str(error)[:120])
+    if empty is not None:
+        return empty
+    raise RuntimeError(last_error)
+
+
+def _native_order_sysid(row):
+    return str(_first_attr(row, ["m_strOrderSysID"], "") or
+               _first_attr(row, ["order_sys_id"], "") or "")
+
+
+def _native_match_diagnostic(acc, path, order, orders, matches):
+    state = order["native"]
+    now = time.time()
+    if now - state.get("match_diagnostic_at", 0) < MAIN_LOG_INTERVAL_SEC:
+        return
+    expected_side = 48 if order["action"] == "buy" else 49
+    detail = {
+        "reason": "no_match" if not matches else "ambiguous",
+        "queried_orders": len(orders), "matched_orders": len(matches),
+        "marker_matches": sum(any(str(_first_attr(row, [name], "")) == state["marker"]
+                                  for name in ("m_strRemark", "user_order_id")) for row in orders),
+        "account_matches": sum(str(_first_attr(row, ["m_strAccountID"], acc["account_id"])) ==
+                               str(acc["account_id"]) for row in orders),
+        "stock_matches": sum(_canonical_stock(_first_attr(row, ["m_strInstrumentID"], ""),
+                                              _first_attr(row, ["m_strExchangeID"], "")) ==
+                             _canonical_stock(order["stock_code"]) for row in orders),
+        "side_matches": sum(_as_int(_first_attr(row, ["m_nOffsetFlag"], -1), -1) ==
+                            expected_side for row in orders),
+        "volume_matches": sum(_as_int(_first_attr(row, ["m_nVolumeTotalOriginal"], 0)) ==
+                              int(order["volume"]) for row in orders)}
+    state["match_diagnostic_at"] = now
+    state["match_diagnostic"] = detail
+    _atomic_write_json(path, order)
+    log("[%s] native match pending oid=%s detail=%s" % (
+        acc["account_id"], order["order_id"], json.dumps(detail, sort_keys=True)))
 
 
 def _native_order_matches(row, acc, order):
     state = order["native"]
-    marker = str(_first_attr(row, ["m_strRemark", "user_order_id"], ""))
-    sysid = str(_first_attr(row, ["m_strOrderSysID", "order_sys_id"], "") or "")
-    if marker != state["marker"] and not (state.get("broker_sysid") and sysid == state["broker_sysid"]):
+    marker_matches = any(str(_first_attr(row, [name], "")) == state["marker"]
+                         for name in ("m_strRemark", "user_order_id"))
+    sysid = _native_order_sysid(row)
+    if not marker_matches and not (state.get("broker_sysid") and sysid == state["broker_sysid"]):
         return False
     if str(_first_attr(row, ["m_strAccountID"], acc["account_id"])) != str(acc["account_id"]):
         return False
@@ -820,7 +866,7 @@ def _native_fill_rows(rows, acc, order, sysid):
     expected_side = 48 if order["action"] == "buy" else 49
     trade_date = order["timestamp"][:10].replace("-", "")
     for row in rows:
-        if str(_first_attr(row, ["m_strOrderSysID"], "")) != sysid:
+        if _native_order_sysid(row) != sysid:
             continue
         if str(_first_attr(row, ["m_strAccountID"], acc["account_id"])) != str(acc["account_id"]):
             continue
@@ -908,17 +954,21 @@ def _poll_native_orders(acc):
                 records.append((path, order))
     if not records:
         return
+    _record_export(acc, "orders")
     try:
         orders = _native_details(acc, "ORDER")
         deals = _native_details(acc, "DEAL")
+        _record_export(acc, "orders", True)
     except Exception as e:
+        _record_export(acc, "orders", False, str(e)[:120])
         log("[%s] native order query unavailable: %s" % (acc["account_id"], str(e)[:120]))
         return
     for path, order in records:
         try:
             matches = [row for row in orders if _native_order_matches(row, acc, order)]
-            unique = {str(_first_attr(row, ["m_strOrderSysID"], "") or "") for row in matches}
+            unique = {_native_order_sysid(row) for row in matches}
             if len(unique) != 1 or "" in unique:
+                _native_match_diagnostic(acc, path, order, orders, matches)
                 continue
             sysid = next(iter(unique))
             state = order["native"]

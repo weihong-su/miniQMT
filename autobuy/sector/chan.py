@@ -139,7 +139,7 @@ def evaluate_chan_f6b_today(
     sector_is_bull: bool = False,
 ) -> Dict[str, Any]:
     """分别计算截至昨日与当前的独立快照，只采用当日新确认买点。"""
-    clean = clean_kline_df(df, is_index=False)
+    clean = clean_kline_df(df, is_index=False, _copy_result=False)
     if not clean.empty:
         values = clean[["open","high","low","close","volume"]].to_numpy(dtype=float)
         if (not np.isfinite(values).all() or
@@ -164,6 +164,7 @@ def evaluate_chan_f6b_today(
     from autobuy.sector.vendor.chan_py.Chan import CChan
     from autobuy.sector.vendor.chan_py.ChanConfig import CChanConfig
     from autobuy.sector.vendor.chan_py.Common.CEnum import AUTYPE, DATA_SRC, KL_TYPE
+    from autobuy.sector.vendor.chan_py.Math.BOLL import BollModel
 
     cfg_dict = {
         "trigger_step": True,
@@ -192,6 +193,9 @@ def evaluate_chan_f6b_today(
         ch.conf.trigger_step = False
         for kl_list in ch.kl_datas.values():
             kl_list.step_calculation = False
+            # F6b 的买点和评分不读取布林带，保留其余指标及独立快照。
+            kl_list.metric_model_lst = [model for model in kl_list.metric_model_lst
+                                        if not isinstance(model, BollModel)]
         ch.trigger_load({KL_TYPE.K_DAY: sub_klus})
         return _collect_confirmed_bottom_bsps(
             ch[0],
