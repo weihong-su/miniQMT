@@ -39,6 +39,7 @@ C:\QuantIPC\
       quotes.json
       producer.json
       subscriptions.json
+      activity_YYYY-MM-DD.json
     orders\
       pending\
       processing\
@@ -55,6 +56,7 @@ C:\QuantIPC\
 | `quotes.json` | 文件导出时间，以及各股原始 `time` / `timetag`、价格和盘口 |
 | `producer.json` | 版本、PID、启动时间、最后主循环时点、各导出任务的尝试 / 成功时间及错误 |
 | `subscriptions.json` | miniQMT 请求导出的证券列表 |
+| `activity_YYYY-MM-DD.json` | 模型交易主线程采集的全账户当日真实成交；按日保留，可包含客户端手工单 |
 
 `config.json` 至少包含账号与类型；`qmt_path` 用于兼容路径。示例：
 
@@ -135,7 +137,7 @@ C:\QuantIPC\
 
 生产端 `producer.json` 的 `exports.orders` 记录订单查询的尝试、成功时间和异常。查询成功但没有唯一柜台关联时，`processing` 中的 `native.match_diagnostic` 按现有日志间隔记录订单数、匹配数及标记、账号、证券、方向、数量的匹配计数，并输出 `native match pending`。这些计数用于定位条件，不代替完整身份核验；没有唯一关联时不发柜台撤单。
 
-更新 `QMT_trade_executor.py` 后，需要在大 QMT 模型交易编辑器中替换、保存编译并重新启动执行器；只重启 miniQMT 或只更新磁盘文件不会更新另一个进程中的脚本。以 `producer.json.version=2026.12.28.1` 和新的启动时间确认加载，保留现有数据库、processing、claims、撤单文件及回执，让新脚本继续对账旧委托；仅在唯一柜台关联后处理已有撤单请求，未知提交不重发。
+更新 `QMT_trade_executor.py` 后，需要在大 QMT 模型交易编辑器中替换、保存编译并重新启动执行器；只重启 miniQMT 或只更新磁盘文件不会更新另一个进程中的脚本。以 `producer.json.version=2026.12.31.1` 和新的启动时间确认加载，保留现有数据库、processing、claims、撤单文件及回执，让新脚本继续对账旧委托；仅在唯一柜台关联后处理已有撤单请求，未知提交不重发。
 
 ## 回执、启动与跨日恢复
 
@@ -168,3 +170,13 @@ IPC 行情适配器不调用本地 xtdata 历史下载。标准历史链为 Tush
 5. 若生产端日志持续报 `account query returned another account`，先在大 QMT 中彻底停止模型交易，核对模型绑定的实盘资金账号与 `config.json` 的 `account_id` 一致后再重新编译、保存并启动。
 6. 查看 pending / processing / done 和撤单终态；未知提交先核对券商与回执，不手写第二笔相同指令。
 7. 如果旧版本出现缺少 `pending_orders_lock` / `callback_refresh_lock` 的启动错误，更新 miniQMT 的启动时序修正后，在维护窗口重启核对。
+
+## 外部成交与清仓库存核对（2026.12.31.1）
+
+模型交易主线程每轮独立查询全账户当日 DEAL 并导出按日成交文件，即使 processing 为空也采集。客户端合并真实分笔与本机回执，保留成交号字符串，并用账号、日期、证券及方向隔离；已归档的本机回执仍用于识别原委托，避免再记为 external。旧执行器没有此文件时仍兼容本机回执查询，但无法仅靠本机回执覆盖客户端外部单。
+
+持仓首次同步、同股数量增加/减少、清仓及每60秒周期均触发幂等成交补记。快照过期、账号错误或明细冲突不会被当作“没有成交”。必须同时部署 miniQMT 后端和大QMT执行器，以新的 producer 版本和启动时间验收；仅重启 miniQMT 不会更新模型交易脚本。
+
+连续空仓确认并且网格委托已终结后，position_cleared 会话的残留网格库存会生成 grid_inventory_exits 退出凭据；停止状态、凭据和库存核销在同一事务提交。重建会按时间重放退出事件，避免旧批次复活。该动作不伪造卖出价、成交号、时间或费用，保留原买入批次，真实盈亏标记为 pending_external_reconciliation，Web显示“待对账”。
+
+历史停止会话可使用 `python scripts/repair_external_grid_inventory.py --help` 查看维护参数。默认只读预演；必须给出目标数据库、账号、会话号、残留数量及证据，校验账号、停止原因、当前空仓及收盘快照。显式加 --apply 才写入，并先生成SQLite一致性备份。真实卖出流水和费用仍须使用券商原始成交或交割单补齐，不能以现金差额推算；已有交割单导入工具不会自动新增完全缺失的成交。

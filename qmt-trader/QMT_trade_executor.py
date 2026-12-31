@@ -75,7 +75,7 @@ _LOG_LOCK = threading.Lock()
 _EXPORT_LOCK = threading.Lock()
 _EXPORT_STATE = {}
 _EXECUTOR_STARTED_AT = datetime.now().isoformat()
-_EXECUTOR_VERSION = "2026.12.28.1"
+_EXECUTOR_VERSION = "2026.12.31.1"
 
 
 def _rotate_log(path):
@@ -944,6 +944,35 @@ def _submit_native_order(acc, processing_path, order):
         acc["account_id"], order["order_id"], order["native"]["phase"]))
 
 
+def _export_broker_activity(acc, deals):
+    day = datetime.now().strftime("%Y-%m-%d")
+    records = {}
+    for row in deals:
+        owner = str(_first_attr(row, ["m_strAccountID"], acc["account_id"]))
+        if owner != str(acc["account_id"]):
+            continue
+        code = _canonical_stock(_first_attr(row, ["m_strInstrumentID"], ""),
+                                _first_attr(row, ["m_strExchangeID"], ""))
+        side = _as_int(_first_attr(row, ["m_nOffsetFlag"], -1), -1)
+        sysid = _native_order_sysid(row)
+        trade_day = str(_first_attr(row, ["m_strTradeDate"], "")).replace("-", "")
+        if not code or side not in (48, 49) or not sysid or trade_day != day.replace("-", ""):
+            continue
+        order = {"stock_code": code, "action": "buy" if side == 48 else "sell",
+                 "timestamp": day}
+        for fill in _native_fill_rows([row], acc, order, sysid):
+            key = (code, side, fill["trade_id"])
+            value = dict(fill, account_id=owner, stock_code=code,
+                         order_id=sysid, order_type=STOCK_BUY if side == 48 else STOCK_SELL)
+            if key in records and records[key] != value:
+                raise ValueError("conflicting broker fill identity")
+            records[key] = value
+    value = {"account_id": str(acc["account_id"]), "timestamp": datetime.now().isoformat(),
+             "trade_date": day, "deals": list(records.values())}
+    _atomic_write_json(os.path.join(acc["dirs"]["status"], "activity_%s.json" % day), value)
+    _record_export(acc, "activity", True)
+
+
 def _poll_native_orders(acc):
     records = []
     for name in os.listdir(acc["dirs"]["processing"]):
@@ -952,12 +981,11 @@ def _poll_native_orders(acc):
             order = _load_json(path)
             if order and order.get("native"):
                 records.append((path, order))
-    if not records:
-        return
     _record_export(acc, "orders")
     try:
         orders = _native_details(acc, "ORDER")
         deals = _native_details(acc, "DEAL")
+        _export_broker_activity(acc, deals)
         _record_export(acc, "orders", True)
     except Exception as e:
         _record_export(acc, "orders", False, str(e)[:120])

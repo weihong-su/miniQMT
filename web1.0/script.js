@@ -3230,6 +3230,12 @@
         const ratioEl = document.getElementById('gridDetailProfitRatio');
         ratioEl.textContent = `盈亏率 ${formatGridPercent(profitRatio)}`;
         setGridPnlClass(ratioEl, profitRatio);
+        if (snapshot.pnl_status === 'pending_external_reconciliation') {
+            totalPnlEl.textContent = '待对账';
+            realizedEl.textContent = '待对账';
+            ratioEl.textContent = '外部清仓盈亏待对账';
+            [totalPnlEl, realizedEl, ratioEl].forEach(el => el.classList.remove('profit', 'loss'));
+        }
 
         document.getElementById('gridDetailOpenVolume').textContent =
             `未平网格 ${Number(snapshot.open_volume || 0).toFixed(0)} 股`;
@@ -3248,7 +3254,9 @@
             : snapshot.method === 'memory_true_pnl'
                 ? '内存真实盈亏'
                 : '兼容降级';
-        methodEl.textContent = `${methodName}${snapshot.is_degraded ? ' · 降级' : ''}`;
+        methodEl.textContent = snapshot.pnl_status === 'pending_external_reconciliation'
+            ? `外部退出 ${snapshot.external_exit_volume || 0} 股 · 盈亏待对账`
+            : `${methodName}${snapshot.is_degraded ? ' · 降级' : ''}`;
         methodEl.className = `grid-detail-method${snapshot.is_degraded ? ' degraded' : ''}`;
 
         document.getElementById('gridDetailTradeTotal').textContent =
@@ -3659,6 +3667,11 @@
                 const unrealized = Number(snapshot.unrealized_pnl ?? 0);
                 breakdown.textContent = `${formatGridMoney(realized)} / ${formatGridMoney(unrealized)}`;
                 breakdown.className = (realized + unrealized) >= 0 ? 'tooltip-value profit' : 'tooltip-value loss';
+            }
+            if (snapshot.pnl_status === 'pending_external_reconciliation') {
+                profitElement.textContent = '外部清仓待对账';
+                profitElement.className = 'tooltip-value';
+                if (breakdown) breakdown.textContent = '待对账';
             }
         }
 

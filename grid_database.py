@@ -465,6 +465,19 @@ class DatabaseManager:
             ON grid_lot_matches(sell_trade_id)
         """)
 
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS grid_inventory_exits (
+                session_id INTEGER PRIMARY KEY,
+                stock_code TEXT NOT NULL,
+                observed_at TEXT NOT NULL,
+                volume INTEGER NOT NULL CHECK(volume > 0),
+                cost_basis REAL NOT NULL,
+                evidence TEXT NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (session_id) REFERENCES grid_trading_sessions(id) ON DELETE CASCADE
+            )
+        """)
+
         # 创建grid_config_templates表(网格配置模板)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS grid_config_templates (
@@ -629,6 +642,8 @@ class DatabaseManager:
                 SET status=?, stop_time=?, stop_reason=?, updated_at=CURRENT_TIMESTAMP
                 WHERE id=?
             """, ('stopped', datetime.now().isoformat(), reason, session_id))
+            if reason == 'position_cleared':
+                self.record_cleared_grid_inventory(session_id)
             logger.debug(f"[网格库] stop_grid_session: 停止完成 session_id={session_id}, affected_rows={cursor.rowcount}")
 
     def get_all_grid_sessions(self) -> list:
@@ -1082,6 +1097,73 @@ class DatabaseManager:
                 self.conn.rollback()
                 raise
 
+    def _apply_grid_inventory_exit(self, cursor, event):
+        """重放已确认的库存退出，不生成卖出成交或推算收益。"""
+        remaining = int(event['volume'])
+        lots = cursor.execute("""
+            SELECT * FROM grid_lots WHERE session_id=? AND remaining_volume>0
+            AND replace(opened_at,'T',' ') <= replace(?,'T',' ')
+            ORDER BY opened_at DESC, id DESC
+        """, (event['session_id'], event['observed_at'])).fetchall()
+        cost = 0.0
+        for lot in lots:
+            if remaining <= 0:
+                break
+            quantity = min(remaining, int(lot['remaining_volume']))
+            new_volume = int(lot['remaining_volume']) - quantity
+            cursor.execute("""
+                UPDATE grid_lots SET remaining_volume=?, status=?, updated_at=CURRENT_TIMESTAMP
+                WHERE id=?
+            """, (new_volume, 'external_closed' if new_volume == 0 else 'open', lot['id']))
+            remaining -= quantity
+            cost += quantity * float(lot['buy_price'])
+        if remaining:
+            raise ValueError('外部退出凭据与网格批次数量不符，暂停核销')
+        return cost
+
+    def record_cleared_grid_inventory(self, session_id, observed_at=None, evidence=None):
+        """为已确认清仓的停止会话核销剩余库存，持久凭据供重建重放。"""
+        with self._write_transaction():
+            cursor = self.conn.cursor()
+            session = cursor.execute("SELECT * FROM grid_trading_sessions WHERE id=?",
+                                     (session_id,)).fetchone()
+            if not session or session['status'] != 'stopped' or session['stop_reason'] != 'position_cleared':
+                raise ValueError('仅允许对已确认清仓的停止会话核销库存')
+            previous = cursor.execute("SELECT * FROM grid_inventory_exits WHERE session_id=?",
+                                      (session_id,)).fetchone()
+            if previous:
+                return int(previous['volume'])
+            pending = cursor.execute("""
+                SELECT 1 FROM grid_orders_scoped WHERE session_id=?
+                AND status IN ('submitted','partial_filled','cancel_requested','cancel_failed')
+                LIMIT 1
+            """, (session_id,)).fetchone()
+            if pending:
+                raise ValueError('仍有未终结网格委托，不能核销库存')
+            quantity = cursor.execute("""
+                SELECT COALESCE(SUM(remaining_volume),0) FROM grid_lots WHERE session_id=?
+            """, (session_id,)).fetchone()[0]
+            if not quantity:
+                return 0
+            event = dict(session_id=session_id, volume=int(quantity),
+                         observed_at=observed_at or session['stop_time'],
+                         evidence=evidence or '持仓连续空仓确认后停止会话；真实成交及费用待对账')
+            datetime.fromisoformat(event['observed_at'])
+            cost = self._apply_grid_inventory_exit(cursor, event)
+            cursor.execute("""
+                INSERT INTO grid_inventory_exits
+                (session_id,stock_code,observed_at,volume,cost_basis,evidence)
+                VALUES (?,?,?,?,?,?)
+            """, (session_id, session['stock_code'], event['observed_at'],
+                  event['volume'], cost, event['evidence']))
+            cursor.execute("""
+                UPDATE grid_trading_sessions SET current_investment=0, updated_at=CURRENT_TIMESTAMP
+                WHERE id=?
+            """, (session_id,))
+            logger.warning(f"[网格库] 清仓库存核销 session_id={session_id}, volume={quantity}, "
+                           "pnl_status=pending_external_reconciliation")
+            return int(quantity)
+
     def get_grid_lots(self, session_id: int, open_only: bool = False) -> list:
         """获取网格库存批次。"""
         with self.lock:
@@ -1135,6 +1217,12 @@ class DatabaseManager:
         """, (session_id,))
         match_row = dict(cursor.fetchone())
 
+        exit_row = cursor.execute("""
+            SELECT COALESCE(SUM(volume),0), COALESCE(SUM(cost_basis),0)
+            FROM grid_inventory_exits WHERE session_id=?
+        """, (session_id,)).fetchone()
+        external_volume = int(exit_row[0])
+
         current_price = float(current_price) if current_price is not None else None
         open_market_value = (
             float(lot_row['open_volume']) * current_price
@@ -1156,7 +1244,10 @@ class DatabaseManager:
             'open_market_value': open_market_value,
             'realized_pnl': float(match_row['realized_pnl'] or 0.0),
             'unrealized_pnl': unrealized_pnl,
-            'true_pnl': true_pnl
+            'true_pnl': true_pnl,
+            'external_exit_volume': external_volume,
+            'external_exit_cost': float(exit_row[1]),
+            'pnl_status': 'pending_external_reconciliation' if external_volume else 'complete'
         }
 
     def get_grid_ledger_summary(self, session_id: int, current_price: float = None) -> dict:
@@ -1196,8 +1287,15 @@ class DatabaseManager:
 
                 cursor.execute("DELETE FROM grid_lot_matches WHERE session_id=?", (session_id,))
                 cursor.execute("DELETE FROM grid_lots WHERE session_id=?", (session_id,))
-                for trade in trades:
-                    self._apply_grid_ledger(cursor, trade)
+                exits = [dict(row) for row in cursor.execute(
+                    "SELECT * FROM grid_inventory_exits WHERE session_id=?", (session_id,))]
+                events = [(row['trade_time'], 0, row) for row in trades]
+                events += [(row['observed_at'], 1, row) for row in exits]
+                for _, kind, event in sorted(events, key=lambda item: (item[0].replace('T', ' '), item[1])):
+                    if kind:
+                        self._apply_grid_inventory_exit(cursor, event)
+                    else:
+                        self._apply_grid_ledger(cursor, event)
 
                 summary = self._get_grid_ledger_summary_unlocked(cursor, session_id, None)
                 cursor.execute("""

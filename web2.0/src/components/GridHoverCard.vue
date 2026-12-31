@@ -54,6 +54,7 @@ const runtime = computed(() => {
 })
 
 const method = computed(() => {
+  if (pnl.value?.pnl_status === 'pending_external_reconciliation') return '外部清仓 · 盈亏待对账'
   const map: Record<string, string> = {
     ledger_true_pnl: '真实账本',
     memory_true_pnl: '内存真实盈亏',
@@ -88,7 +89,7 @@ function pct(v: number | null | undefined, digits = 2): string {
           <div class="flex justify-between">
             <dt class="text-slate-400">网格盈亏</dt>
             <dd :class="['font-mono font-semibold', (profitRatio ?? 0) > 0 ? 'text-red-600' : (profitRatio ?? 0) < 0 ? 'text-emerald-600' : 'text-slate-500']">
-              {{ pct(profitRatio) }}
+              {{ pnl?.pnl_status === 'pending_external_reconciliation' ? '待对账' : pct(profitRatio) }}
             </dd>
           </div>
           <div class="flex justify-between">

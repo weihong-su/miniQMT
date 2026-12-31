@@ -1663,14 +1663,16 @@ def execute_buy():
         for stock_code in selected_stocks:
             if buy_data.get('automatic_source') in ('sector_pullback', 'candidate_pool'):
                 from autobuy.sector.execution import execute_sector_buy
+                diagnostic = {}
                 order_id = execute_sector_buy(
-                    stock_code, buy_data, get_position_manager_instance(), trading_executor)
+                    stock_code, buy_data, get_position_manager_instance(), trading_executor,
+                    diagnostics=diagnostic)
                 if buy_data.get('request_id'):
                     from autobuy.request_ledger import read_request
                     record = read_request(buy_data['request_id'])
-                    automatic_orders.append(record or {
+                    automatic_orders.append(dict(record or {
                         'request_id': buy_data['request_id'], 'stock_code': stock_code,
-                        'state': 'blocked', 'order_id': None})
+                        'state': 'blocked', 'order_id': None}, **diagnostic))
                 if order_id:
                     success_count += 1
                 else:

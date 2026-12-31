@@ -191,9 +191,12 @@ class PositionManager:
         self._deleting_stocks = set()  # 正在删除的股票代码集合
 
         # 成交流水对账兜底：推送通道失效时成交回报不达，只能靠当日成交查询补账。
-        # 本进程首次成功同步持仓时全量对一次，之后仅在发现新增持仓时再对。
+        # 首次、数量变化及周期核对覆盖同股减仓、清仓和日内净额为零。
         self._trade_reconcile_done = False
         self._reconciled_stock_codes = set()
+        self._reconciled_position_quantities = None
+        self._last_trade_reconcile_time = 0
+        self._trade_reconcile_lock = threading.RLock()
 
         # 网格交易数据库管理器(用于网格交易会话和记录)
         self._cleared_position_cost_warning_ts = {}
@@ -1309,33 +1312,36 @@ class PositionManager:
             logger.debug(f"持仓缓存已失效（原因: {reason}）")
 
     def _maybe_reconcile_missing_trades(self, positions_df):
-        """成交流水对账兜底：本进程首次成功同步持仓时全量对一次，之后仅在出现新持仓时再对。
-
-        外部成交（QMT 客户端策略单/手工单）与推送失效期间的分笔成交都不会实时落库，
-        只有持仓变化会留下痕迹，所以对账挂在持仓同步之后。对账本身只补写缺失成交，
-        幂等，失败不影响监控主循环。
-        """
-        if getattr(config, 'ENABLE_SIMULATION_MODE', False):
+        """首次、持仓数量变化及定期核对全账户成交，失败后保留重试条件。"""
+        if getattr(config, 'ENABLE_SIMULATION_MODE', False) or positions_df is None:
             return
-
+        lock = getattr(self, '_trade_reconcile_lock', None)
+        if lock is None:
+            self._trade_reconcile_lock = lock = threading.RLock()
+        if not lock.acquire(False):
+            return
         try:
-            current_codes = set()
-            if positions_df is not None and not positions_df.empty and 'stock_code' in positions_df.columns:
-                current_codes = {str(code) for code in positions_df['stock_code'] if code is not None}
-
-            new_codes = current_codes - self._reconciled_stock_codes
-            if self._trade_reconcile_done and not new_codes:
+            quantities = {}
+            if not positions_df.empty and 'stock_code' in positions_df.columns:
+                for _, row in positions_df.iterrows():
+                    quantities[str(row['stock_code']).split('.')[0]] = row.get('volume')
+            now = time.monotonic()
+            previous = getattr(self, '_reconciled_position_quantities', None)
+            periodic = now - getattr(self, '_last_trade_reconcile_time', 0) >= config.TRADE_RECONCILE_INTERVAL_SECONDS
+            if self._trade_reconcile_done and quantities == previous and not periodic:
                 return
-
-            first_run = not self._trade_reconcile_done
-            self._trade_reconcile_done = True
-            self._reconciled_stock_codes |= current_codes
-
+            trigger = ("启动后首次持仓同步" if not self._trade_reconcile_done else
+                       "持仓数量变化" if quantities != previous else "定期全账户成交核对")
             from trading_executor import get_trading_executor
-            trigger = "启动后首次持仓同步" if first_run else f"新增持仓 {sorted(new_codes)}"
             get_trading_executor().reconcile_missing_trades(reason=trigger)
+            self._trade_reconcile_done = True
+            self._reconciled_stock_codes = set(quantities)
+            self._reconciled_position_quantities = quantities
+            self._last_trade_reconcile_time = now
         except Exception as e:
             logger.warning(f"[对账] 成交流水对账触发失败: {e}")
+        finally:
+            lock.release()
 
     def get_all_positions(self):
         """获取所有持仓"""

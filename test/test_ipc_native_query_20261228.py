@@ -186,7 +186,7 @@ class TestNativeQueryCompatibility(_NativeIpcBase):
         data = ex._load_json(os.path.join(self.acc["dirs"]["status"], "producer.json"))
         self.assertIn("orders", data["exports"])
         self.assertIsNone(data["exports"]["orders"]["last_error"])
-        self.assertEqual(data["version"], "2026.12.28.1")
+        self.assertEqual(data["version"], "2026.12.31.1")
 
     def test_real_fill_with_lowercase_query_is_kept_and_terminal_once(self):
         self.prepare(status=56)

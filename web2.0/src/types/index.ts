@@ -176,6 +176,8 @@ export interface GridSession {
 }
 
 export interface GridPnlSnapshot {
+  pnl_status?: 'complete' | 'pending_external_reconciliation'
+  external_exit_volume?: number
   profit_ratio: number
   total_pnl_ratio?: number
   total_pnl: number
@@ -238,6 +240,9 @@ export interface GridLotMatch {
 }
 
 export interface GridLedgerSummary {
+  pnl_status?: 'complete' | 'pending_external_reconciliation'
+  external_exit_volume?: number
+  external_exit_cost?: number
   has_ledger: boolean
   lot_count: number
   match_count: number

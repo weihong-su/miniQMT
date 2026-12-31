@@ -352,7 +352,9 @@
         "test.test_qmt_ipc_position_manager_integration",
         "test.test_ipc_startup_race",
         "test.test_ipc_full_chain",
-        "test.test_runtime_ops_20261126"
+        "test.test_runtime_ops_20261126",
+        "test.test_runtime_repair_20261231",
+        "test.test_runtime_repair_integration_20261231"
       ],
       "priority": "high"
     },
@@ -451,7 +453,9 @@
         "test.test_positions_cache_invalidation",
         "test.test_snapshot_freshness",
         "test.test_runtime_optimization",
-        "test.test_runtime_ops_20261202"
+        "test.test_runtime_ops_20261202",
+        "test.test_runtime_repair_20261231",
+        "test.test_runtime_repair_integration_20261231"
       ],
       "priority": "critical"
     },

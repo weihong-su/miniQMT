@@ -835,7 +835,7 @@ class QmtIpcTrader:
             account_id=self.account,
             stock_code=str(rec.get('stock_code', '')),
             order_id=oid,
-            order_sysid=str(rec.get('entrust_id', '')),
+            order_sysid=str(rec.get('entrust_id') or (rec.get('native') or {}).get('broker_sysid') or ''),
             order_time=self._receipt_time(rec),
             native_deals=(list({str(deal['trade_id']): deal for deal in rec['deals']}.values())
                           if isinstance(rec.get('deals'), list) else None),
@@ -851,11 +851,13 @@ class QmtIpcTrader:
             order_remark=rec.get('remark', ''),
         )
 
-    def _read_all_orders(self):
-        """合并回执及在途文件；终态回执优先，避免新发布委托漏算预占。"""
+    def _read_all_orders(self, include_archive=False):
+        """合并回执及在途文件；成交核对时也保留归档的本机身份。"""
         orders = {}
         cutoff = time.time() - self.done_lookback
-        for directory in ('pending', 'processing', 'done'):
+        directories = ('pending', 'processing', 'done_archive', 'done') if include_archive else (
+            'pending', 'processing', 'done')
+        for directory in directories:
             path = self._dir('orders', directory)
             if not os.path.isdir(path):
                 continue
@@ -864,7 +866,7 @@ class QmtIpcTrader:
                     continue
                 fpath = os.path.join(path, fname)
                 try:
-                    if directory == 'done' and os.path.getmtime(fpath) < cutoff:
+                    if directory in ('done', 'done_archive') and os.path.getmtime(fpath) < cutoff:
                         continue
                 except OSError:
                     continue
@@ -873,7 +875,7 @@ class QmtIpcTrader:
                     continue
                 if rec.get('account_id') and str(rec['account_id']) != str(self.account):
                     continue
-                if directory != 'done':
+                if directory not in ('done', 'done_archive'):
                     rec = dict(rec, status='submitted', total_volume=rec.get('volume', 0),
                                orig_timestamp=rec.get('timestamp'))
                 if not self._receipt_account_valid(rec):
@@ -891,10 +893,65 @@ class QmtIpcTrader:
         """兼容旧名称；返回范围同 query_stock_orders，调用方按真实日期核对。"""
         return self.query_stock_orders()
 
+    def _activity_path(self):
+        return self._dir('status', 'activity_%s.json' % datetime.now().strftime('%Y-%m-%d'))
+
     def query_stock_trades(self):
-        """查询当日成交，兼容 easy_qmt_trader.query_stock_trades()。返回 DataFrame。"""
-        orders = [o for o in self._read_all_orders() if o.order_status in (53, 55, 56)]
-        return self._trades_to_df(orders)
+        """合并本机回执及全账户真实成交；旧生产端仍兼容回执查询。"""
+        orders = self._read_all_orders(include_archive=True)
+        receipts = [o for o in orders if o.order_status in (53, 55, 56)]
+        result = self._trades_to_df(receipts)
+        rows = result.to_dict('records') if _HAS_PANDAS else result
+        path = self._activity_path()
+        if not os.path.exists(path):
+            return result
+        snapshot = read_snapshot(self.ipc_root, self.account, os.path.basename(path),
+                                 config.QMT_IPC_SNAPSHOT_MAX_AGE_SECONDS)
+        local = {}
+        for order in orders:
+            if str(order.order_sysid) and order.order_time:
+                day = datetime.fromtimestamp(order.order_time).strftime('%Y-%m-%d')
+                local[(str(order.order_sysid), str(order.stock_code)[:6], order.order_type, day)] = order
+        for fill in snapshot['deals']:
+            if str(fill.get('account_id')) != str(self.account):
+                raise IpcSnapshotUnavailable('成交明细账号不符')
+            try:
+                day = datetime.fromtimestamp(source_timestamp(fill['time'])).strftime('%Y-%m-%d')
+                side = int(fill['order_type'])
+                code = self.adjust_stock(fill['stock_code'])
+                price, volume = float(fill['price']), float(fill['volume'])
+                amount = float(fill['amount'])
+                if (day != snapshot['trade_date'] or side not in (_STOCK_BUY, _STOCK_SELL)
+                        or not str(fill['trade_id']) or not str(fill['order_id'])
+                        or not math.isfinite(price) or price <= 0
+                        or not math.isfinite(volume) or volume <= 0 or volume != int(volume)
+                        or not math.isfinite(amount) or amount <= 0):
+                    raise ValueError('成交字段无效')
+            except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
+                raise IpcSnapshotUnavailable('成交明细无效: %s' % exc) from exc
+            order = local.get((str(fill['order_id']), code[:6], side, day))
+            rows.append({
+                '账号类型': self.account_type, '资金账号': self.account,
+                '证券代码': code[:6], '委托类型': side,
+                '成交编号': str(fill['trade_id']), '成交时间': fill['time'],
+                '成交均价': price, '成交数量': int(volume), '成交金额': amount,
+                '订单编号': order.order_id if order else str(fill['order_id']),
+                '柜台合同编号': str(fill['order_id']),
+                '策略名称': order.strategy_name if order else 'external',
+                '委托备注': order.order_remark if order else '',
+            })
+        unique = {}
+        for row in rows:
+            try:
+                day = datetime.fromtimestamp(source_timestamp(row['成交时间'])).strftime('%Y-%m-%d')
+            except (TypeError, ValueError, OverflowError, OSError):
+                day = str(row['成交时间'])[:10]
+            key = (row['资金账号'], row['证券代码'], row['委托类型'], day, str(row['成交编号']))
+            if key in unique and any(unique[key][name] != row[name]
+                                     for name in ('成交均价', '成交数量', '订单编号')):
+                raise IpcSnapshotUnavailable('同一成交编号明细冲突')
+            unique[key] = row
+        return pd.DataFrame(list(unique.values())) if _HAS_PANDAS else list(unique.values())
 
     def today_trades(self):
         """今日成交（同 query_stock_trades）。"""

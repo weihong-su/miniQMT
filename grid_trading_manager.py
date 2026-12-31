@@ -544,7 +544,9 @@ class GridTradingManager:
                 'matched_volume': self._safe_int(ledger_summary.get('matched_volume'), 0),
                 'unmatched_volume': self._safe_int(ledger_summary.get('unmatched_volume'), 0),
                 'has_ledger': True,
-                'is_degraded': False,
+                'is_degraded': ledger_summary.get('pnl_status') == 'pending_external_reconciliation',
+                'pnl_status': ledger_summary.get('pnl_status', 'complete'),
+                'external_exit_volume': ledger_summary.get('external_exit_volume', 0),
                 'denominator': max_investment,
                 'denominator_type': 'max_investment'
             })
@@ -1838,6 +1840,10 @@ class GridTradingManager:
 
         # 更新数据库
         self.db.stop_grid_session(session_id, reason)
+        if reason == 'position_cleared':
+            session.current_investment = 0
+            pnl_snapshot = self.get_pnl_snapshot(
+                session, current_price=session.current_center_price or session.center_price)
         logger.debug(f"[网格] _stop_grid_session_unlocked: 数据库更新完成")
 
         # 从内存中移除
@@ -1877,8 +1883,12 @@ class GridTradingManager:
             'stop_reason': reason
         }
 
-        logger.info(f"[网格] 停止完成! stock_code={stock_code}, reason={reason}, "
-                   f"trade_count={session.trade_count}, profit={pnl_snapshot['profit_ratio']*100:.2f}%")
+        if pnl_snapshot.get('pnl_status') == 'pending_external_reconciliation':
+            logger.warning(f"[网格] 停止完成 stock_code={stock_code}, reason={reason}, "
+                           f"external_exit_volume={pnl_snapshot['external_exit_volume']}, 盈亏待对账")
+        else:
+            logger.info(f"[网格] 停止完成! stock_code={stock_code}, reason={reason}, "
+                        f"trade_count={session.trade_count}, profit={pnl_snapshot['profit_ratio']*100:.2f}%")
 
         return final_stats
 

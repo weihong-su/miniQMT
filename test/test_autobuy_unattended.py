@@ -345,7 +345,7 @@ class TestAutomaticRequestLedger(unittest.TestCase):
                 value.now.return_value = NOW
             self.addCleanup(control.stop)
         self.pm = SimpleNamespace(get_position=lambda code: None,
-                                  validate_trading_signal=lambda *args: True)
+                                  validate_trading_signal=lambda *args, **kwargs: (True, "passed", ""))
         self.executor = SimpleNamespace(
             data_manager=SimpleNamespace(get_latest_data=lambda code: {"lastPrice": 10.0}),
             position_manager=SimpleNamespace(qmt_trader=None),

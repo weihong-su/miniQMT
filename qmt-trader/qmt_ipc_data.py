@@ -76,6 +76,10 @@ def read_snapshot(root, account, name, max_age, value=None):
                 number = float(value.get(field, 0))
                 if not math.isfinite(number) or number < 0:
                     raise ValueError("账户金额字段无效")
+        elif name.startswith("activity_"):
+            if (not isinstance(value.get("deals"), list) or
+                    value.get("trade_date") != datetime.now().strftime("%Y-%m-%d")):
+                raise ValueError("成交快照日期或明细格式无效")
         elif not isinstance(value.get("quotes"), dict):
             raise ValueError("行情列表格式无效")
         return value

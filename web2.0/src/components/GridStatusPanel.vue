@@ -79,7 +79,12 @@ function statusClass(status: string) {
   return 'badge-blue'
 }
 
+function pnlPending(session: GridSession) {
+  return session.pnl_snapshot?.pnl_status === 'pending_external_reconciliation'
+}
+
 function pnlMethod(session: GridSession) {
+  if (pnlPending(session)) return '外部清仓 · 盈亏待对账'
   const snapshot = session.pnl_snapshot
   if (!snapshot) return '--'
   const map: Record<string, string> = {
@@ -94,6 +99,7 @@ function lotStatusLabel(status: string) {
   const map: Record<string, string> = {
     open: '未平',
     closed: '已平',
+    external_closed: '外部退出',
   }
   return map[status] || status || '--'
 }
@@ -146,7 +152,7 @@ function tradeTypeClass(type: string) {
       </div>
       <div class="flex items-center gap-3 text-xs text-slate-400">
         <span class="font-mono text-[10px]">{{ age }}</span>
-        <span>汇总盈亏 <strong :class="['font-mono', profitClass(totalPnl)]">{{ fmtMoney(totalPnl) }}</strong></span>
+        <span>{{ grid.sessions.some(pnlPending) ? '汇总盈亏（含待对账会话）' : '汇总盈亏' }} <strong :class="['font-mono', profitClass(totalPnl)]">{{ fmtMoney(totalPnl) }}</strong></span>
       </div>
     </div>
 
@@ -169,10 +175,10 @@ function tradeTypeClass(type: string) {
           </div>
           <div class="min-w-0 flex-shrink-0 text-right">
             <div :class="['max-w-[140px] truncate font-mono text-base font-bold', profitClass(Number(session.pnl_snapshot?.total_pnl ?? session.grid_profit ?? 0))]">
-              {{ fmtMoney(Number(session.pnl_snapshot?.total_pnl ?? session.grid_profit ?? 0)) }}
+              {{ pnlPending(session) ? '待对账' : fmtMoney(Number(session.pnl_snapshot?.total_pnl ?? session.grid_profit ?? 0)) }}
             </div>
             <div :class="['font-mono text-xs', profitClass(Number(session.profit_ratio || 0))]">
-              {{ fmtPercent(ratioForDisplay(session.pnl_snapshot?.profit_ratio ?? session.profit_ratio)) }}
+              {{ pnlPending(session) ? '待对账' : fmtPercent(ratioForDisplay(session.pnl_snapshot?.profit_ratio ?? session.profit_ratio)) }}
             </div>
           </div>
         </div>
@@ -235,10 +241,10 @@ function tradeTypeClass(type: string) {
               </div>
             </td>
             <td :class="['px-3 py-2.5 text-right font-mono font-semibold', profitClass(Number(session.pnl_snapshot?.total_pnl ?? session.grid_profit ?? 0))]">
-              {{ fmtMoney(Number(session.pnl_snapshot?.total_pnl ?? session.grid_profit ?? 0)) }}
+              {{ pnlPending(session) ? '待对账' : fmtMoney(Number(session.pnl_snapshot?.total_pnl ?? session.grid_profit ?? 0)) }}
             </td>
             <td :class="['px-3 py-2.5 text-right font-mono', profitClass(Number(session.profit_ratio || 0))]">
-              {{ fmtPercent(ratioForDisplay(session.pnl_snapshot?.profit_ratio ?? session.profit_ratio)) }}
+              {{ pnlPending(session) ? '待对账' : fmtPercent(ratioForDisplay(session.pnl_snapshot?.profit_ratio ?? session.profit_ratio)) }}
             </td>
             <td class="px-3 py-2.5 text-right font-mono text-slate-600">
               {{ fmtMoney(session.pnl_snapshot?.realized_pnl || 0) }}
@@ -311,10 +317,10 @@ function tradeTypeClass(type: string) {
             <div class="stat-card">
               <div class="stat-label">总盈亏</div>
               <div :class="['stat-value font-mono', profitClass(Number(selectedSummary?.true_pnl ?? selectedSummary?.total_pnl ?? selectedSession.grid_profit ?? 0))]">
-                {{ fmtMoney(Number(selectedSummary?.true_pnl ?? selectedSummary?.total_pnl ?? selectedSession.grid_profit ?? 0)) }}
+                {{ pnlPending(selectedSession) ? '待对账' : fmtMoney(Number(selectedSummary?.true_pnl ?? selectedSummary?.total_pnl ?? selectedSession.grid_profit ?? 0)) }}
               </div>
               <div :class="['text-xs mt-1 font-mono', profitClass(Number(selectedSession.profit_ratio || 0))]">
-                {{ fmtPercent(ratioForDisplay(selectedSession.pnl_snapshot?.profit_ratio ?? selectedSession.profit_ratio)) }}
+                {{ pnlPending(selectedSession) ? '待对账' : fmtPercent(ratioForDisplay(selectedSession.pnl_snapshot?.profit_ratio ?? selectedSession.profit_ratio)) }}
               </div>
             </div>
             <div class="stat-card">
