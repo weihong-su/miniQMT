@@ -24,6 +24,9 @@ miniQMT 总控制台后端（被 miniqmt.bat 调用）。
   autobuy-stop               停止自动买入服务
   autobuy-status             查看自动买入服务状态
   autobuy-log                查看自动买入服务日志
+  autobuy-market-status      只读检查行情冷却及历史服务
+  autobuy-market-check       只读验证行情，支持 --gateway / --fail-first-node
+  autobuy-history-serve      前台运行本机历史服务（不启动交易）
   settlement-migrate         交割单数据库迁移（建新表 + 扩展 trade_records）※需先停机
   settlement-backfill        历史回填（account/标签/时间来源/手续费）※需先停机
   settlement-import          导入券商对账单，回填真实成交时间 ※需先停机
@@ -1913,6 +1916,7 @@ def cmd_sector_autobuy_menu(_args):
         print("  [e] 缠论缓存预热（仅行情）；恢复任务保存所选任务")
         print("  [5] 停止自动买入   [6] 查看状态   [7] 查看日志")
         print("  [8] 启用无人值守恢复   [9] 停用无人值守恢复   [a] 恢复核验")
+        print("  [f] 行情源状态   [g] Mootdx 只读验证   [h] 历史灾备只读验证")
         print("  [b] 返回服务管理")
         choice = input("请选择: ").strip().lower()
         if choice in ("b", "q", ""):
@@ -1937,6 +1941,11 @@ def cmd_sector_autobuy_menu(_args):
             cmd_autobuy_task(argparse.Namespace(enable=choice == "8"))
         elif choice == "a":
             cmd_autobuy_recover(None)
+        elif choice == "f":
+            cmd_autobuy_market_status(None)
+        elif choice in ("g", "h"):
+            cmd_autobuy_market_check(argparse.Namespace(gateway=choice == "h",
+                                                       fail_first_node=choice == "g", output=None))
         else:
             print("无效选择")
 
@@ -2167,6 +2176,62 @@ def cmd_autobuy_status(_args) -> int:
         print(f"  最近任务错误 : {error}")
     print(f"  更新时间 : {display(st.get('updated_at'))}")
     return 0
+
+
+def cmd_autobuy_market_status(_args) -> int:
+    """只读检查行情冷却及历史服务，不把服务存活当作交易就绪。"""
+    import urllib.request
+    import config
+    from autobuy.locking import read_json
+    from autobuy.market_recovery import access_key
+    print("  自动选股行情：Mootdx 节点恢复 → 单主机 Tushare 历史灾备")
+    try:
+        path = PROJECT_ROOT / Path(_sector_config().scan.history_cache_path).parent / "market_health.json"
+        rows = read_json(path)
+        rows = rows if isinstance(rows, dict) else {}
+        cooling = sum(1 for row in rows.values() if isinstance(row, dict)
+                      and isinstance(row.get("until"), (int, float)) and row["until"] > time.time())
+        print(f"  当前冷却记录 : {cooling}；无记录不能证明节点正常")
+        if not config.AUTOBUY_HISTORY_URL:
+            print("  历史灾备未配置；设置 AUTOBUY_HISTORY_URL 后重启 autobuy")
+            return 0
+        key = access_key()
+        if not key:
+            print("  历史服务读取凭证缺失")
+            return 1
+        request = urllib.request.Request(config.AUTOBUY_HISTORY_URL + "/health",
+                                        headers={"X-Autobuy-Data-Token": key})
+        with urllib.request.urlopen(request, timeout=config.AUTOBUY_HISTORY_TIMEOUT_SECONDS) as response:
+            raw = response.read(config.AUTOBUY_HISTORY_MAX_RESPONSE_BYTES + 1)
+        if len(raw) > config.AUTOBUY_HISTORY_MAX_RESPONSE_BYTES:
+            raise ValueError("历史健康响应过大")
+        value = json.loads(raw)
+        if not isinstance(value, dict) or value.get("service") != "autobuy-history":
+            raise ValueError("历史服务身份不符")
+        print("  历史服务 : 已通过读取凭证鉴权")
+        print("  历史服务可访问不代表盘中板块、完整历史或交易已经就绪")
+        return 0
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"  行情状态检查失败 : {type(exc).__name__}；请核对服务、读取凭证及本地诊断")
+        return 1
+
+
+def cmd_autobuy_market_check(args) -> int:
+    """复用已有只读探测脚本，保留参数、项目目录及失败退出码。"""
+    command = [sys.executable, "-B", str(PROJECT_ROOT / "scripts" / "verify_autobuy_market.py")]
+    if getattr(args, "gateway", False):
+        command.append("--gateway")
+    if getattr(args, "fail_first_node", False):
+        command.append("--fail-first-node")
+    command.extend(["--output", str(getattr(args, "output", None)
+                                    or PROJECT_ROOT / "logs" / "autobuy_market_probe.json")])
+    return subprocess.run(command, cwd=str(PROJECT_ROOT)).returncode
+
+
+def cmd_autobuy_history_serve(_args) -> int:
+    """前台启动既有历史服务，沿用回环绑定、指定主机及 Token 独占校验。"""
+    return subprocess.run([sys.executable, "-B", "-m", "autobuy.history_gateway"],
+                          cwd=str(PROJECT_ROOT)).returncode
 
 
 def cmd_autobuy_logs(_args) -> int:
@@ -3339,6 +3404,13 @@ def main() -> int:
     sub.add_parser("autobuy-simulate")
     sub.add_parser("autobuy-stop")
     sub.add_parser("autobuy-status")
+    sub.add_parser("autobuy-market-status", help="只读检查行情冷却和历史服务鉴权")
+    sp = sub.add_parser("autobuy-market-check", help="只读验证自动选股行情，不下单")
+    sp.add_argument("--gateway", action="store_true", help="验证 Tushare 历史服务")
+    sp.add_argument("--fail-first-node", action="store_true", help="临时注入坏首节点")
+    sp.add_argument("--output", default=str(PROJECT_ROOT / "logs" / "autobuy_market_probe.json"),
+                    help="JSON 验证报告路径；相对路径以项目根目录为准")
+    sub.add_parser("autobuy-history-serve", help="前台运行本机只读历史服务；已有恢复任务时不要重复启动")
     sub.add_parser("autobuy-log")
     sub.add_parser("autobuy-logs")
     sub.add_parser("autobuy-config")
@@ -3382,6 +3454,9 @@ def main() -> int:
         "autobuy-simulate": cmd_autobuy_start_simulate,
         "autobuy-stop":   cmd_autobuy_stop,
         "autobuy-status": cmd_autobuy_status,
+        "autobuy-market-status": cmd_autobuy_market_status,
+        "autobuy-market-check": cmd_autobuy_market_check,
+        "autobuy-history-serve": cmd_autobuy_history_serve,
         "autobuy-log":    cmd_autobuy_logs,
         "autobuy-logs":   cmd_autobuy_logs,
         "autobuy-config": cmd_autobuy_config,

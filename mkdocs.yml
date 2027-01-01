@@ -101,6 +101,7 @@ nav:
     - 止盈止损策略: miniqmt/stop-profit-loss.md
     - 网格交易: miniqmt/grid-trading.md
     - 自动买入: miniqmt/autobuy.md
+    - 自动选股行情容错: miniqmt/autobuy-data-resilience.md
     - 大QMT文件 IPC: miniqmt/qmt-ipc-fallback.md
     - 大QMT RPC Redis 部署: miniqmt/qmt-rpc-redis-setup.md
     - QMT order_id 匹配: miniqmt/qmt-order-id-matching.md

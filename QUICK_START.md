@@ -123,6 +123,18 @@ AUTOBUY_POSITION_UNIT=10000
 
 升级含本次门禁补丁的版本时，缠论默认 `miniqmt_ma5`；旧 `SECTOR_AUTOBUY_CHAN_MARKET_GATE=off` 会被校验拒绝。通过尾盘参数页 [k] 改为支持模式，按原账号正常重启服务，先模拟验证；旧恢复快照也需由正常启动更新。见[门禁升级](docs/site/miniqmt/autobuy.md#chan-gate-upgrade)。
 
+### 自动选股行情灾备与诊断
+
+仅在选定的主采集机配置 `TUSHARE_TOKEN` 及 `AUTOBUY_HISTORY_COLLECTOR_HOST`，本机使用 `AUTOBUY_HISTORY_URL=http://127.0.0.1:18089`；需要批量历史准备时启用 `AUTOBUY_HISTORY_AUTO_PREWARM=true`。首次配置后重启 autobuy 父进程，保留原账号、模式、缓存及防重记录。
+
+```powershell
+.\miniqmt.bat autobuy-market-status
+.\miniqmt.bat autobuy-market-check --gateway --output logs/history_probe.json
+.\miniqmt.bat autobuy-market-check --fail-first-node --output logs/mootdx_probe.json
+```
+
+菜单入口为 **[2] → [w] → [f/g/h]**。验证只读，不执行买入；检查 JSON 中的实际 `source` 和日期。已有恢复任务时不重复运行 `autobuy-history-serve`。单 Token 不复制到其它公网机器；本次未部署远端或 Tushare 盘中板块灾备。操作、登录条件与回滚见[行情容错部署](docs/site/miniqmt/autobuy-data-resilience.md)。
+
 ### 通过 HTTP 网关接入文件 IPC
 
 在服务管理页使用 [x] 预览账号 backend=ipc 与 ipc_root，停止相关服务并核对未知请求后应用。[p] → [7] 选择 HTTP 网关，主程序不同时开启本机 IPC/RPC。
@@ -230,6 +242,8 @@ python test/run_ipc_audit.py --grouped-regression --output logs/full_regression
 ```
 
 部署边界、性能及详细结果见[本轮验收报告](docs/plans/ipc_joint_regression_report_20261228.md)。
+
+自动选股行情容错及控制台同步最终完整回归：40 组、218 次模块执行、5039 次用例执行全部通过，去重 153 模块、3354 个测试 ID，失败、错误、跳过及加载失败均为 0。详见[本轮同步验收](docs/plans/autobuy_market_console_publish_report_20270101.md)。
 
 ### 单个测试文件
 

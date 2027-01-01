@@ -475,6 +475,14 @@ web1.0 持仓列表中，鼠标悬停在已启动网格交易的个股复选框�
 
 自动买入恢复任务在当前 Windows 用户登录后检查，沿用冻结账号和模式；人工停止后不会拉起。web2.0 或 Vercel 页面不承载选股调度、预热和恢复任务，保持只读。详细步骤见[常驻运行](autobuy.md#unattended-runtime)，接口边界见[来源协议](web-api.md#autobuy-protocol)。
 
+### 自动选股行情容错与网页状态
+
+Mootdx 节点切换、能力熔断及 Tushare 历史灾备在 Windows 的 autobuy 行情链路执行。网页账户连接正常或交易 API 可访问，不代表该链路的历史缓存、板块和当日报价均已就绪。
+
+在 **[2] → [w] → [f/g/h]** 查看行情源状态及两路只读验证，或运行 `miniqmt.bat autobuy-market-status`、`miniqmt.bat autobuy-market-check --gateway`。JSON 报告会标记实际来源和日期；Mootdx 验证发生历史降级时，不能把总体通过解释为 Mootdx 已恢复。
+
+历史服务默认仅监听本机 `127.0.0.1:18089`，使用独立读取密钥；不要把 Tushare Token 或该读取密钥填入网页的交易 API Token。当前没有新增网页选源、启停采集机或公网接入按钮；web2.0 与 Vercel 继续只读。配置及恢复条件见[行情容错与单 Token 部署](autobuy-data-resilience.md)。
+
 ### 联合扫描超时与最近任务状态
 
 独立自动买入的运行结果在控制台 **[2] → [w] → [6]/[7]** 或 `data/.autobuy_status.json` 查看。网页账户连接正常、总开关开启或成交流水为空，都不能单独证明联合扫描已完成。

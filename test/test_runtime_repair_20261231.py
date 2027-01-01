@@ -16,6 +16,10 @@ class TestAutobuyPreflight(_request_tests.TestAutomaticRequestLedger):
     def setUp(self):
         super().setUp()
         self.pm.validate_trading_signal = Mock(return_value=(True, "passed", ""))
+        # 时间替身仅影响被测模块，避免后台线程污染调用次数和截止时间。
+        clock_patch = patch.object(self.execution, "time", SimpleNamespace(**vars(self.execution.time)))
+        clock_patch.start()
+        self.addCleanup(clock_patch.stop)
 
     def execute(self):
         detail = {}

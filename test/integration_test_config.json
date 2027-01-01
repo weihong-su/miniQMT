@@ -23,6 +23,7 @@
         "test.test_autobuy_status_recovery_20261222",
         "test.test_autobuy_diagnostics_20261215",
         "test.test_autobuy_quote_isolation_20261217",
+        "test.test_autobuy_market_resilience_20270101",
         "test.test_autobuy_prewarm_budget_20261217",
         "test.test_chan_unattended_option",
         "test.test_autobuy_unattended",
@@ -455,7 +456,8 @@
         "test.test_runtime_optimization",
         "test.test_runtime_ops_20261202",
         "test.test_runtime_repair_20261231",
-        "test.test_runtime_repair_integration_20261231"
+        "test.test_runtime_repair_integration_20261231",
+        "test.test_autobuy_market_resilience_20270101"
       ],
       "priority": "critical"
     },

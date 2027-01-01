@@ -17,6 +17,10 @@ REM     4. Project .venv / venv
 REM     5. python in PATH
 REM
 REM   AutoBuy task: chan-autobuy-prewarm / chan-autobuy-start --simulate
+REM   AutoBuy market: autobuy-market-status
+REM     autobuy-market-check --fail-first-node --output logs\mootdx_probe.json
+REM     autobuy-market-check --gateway --output logs\history_probe.json
+REM     autobuy-history-serve (foreground; do not duplicate a recovery task)
 REM   Gateway commands (same CLI as scripts\_launcher.py):
 REM     xqm-backend --account ID --backend ipc --ipc-root C:\QuantIPC
 REM     xqm-ipc-status --account ID

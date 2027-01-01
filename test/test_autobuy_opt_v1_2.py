@@ -169,6 +169,7 @@ class TestBugfixesAndOptA2(unittest.TestCase):
                 "progress": os.path.join(td, "prog.json"),
             }
             with patch("data_manager.get_data_manager", return_value=fake_dm), \
+                    patch("autobuy.market_data.AutoBuyMarketData", return_value=fake_dm), \
                     patch("autobuy.pool.read_candidates", return_value=["600002", "600001"]), \
                     patch.multiple("config", DB_PATH=req["market_db"], DATA_DIR=td,
                                    ENABLE_SIMULATION_MODE=True, ENABLE_AUTO_OPERATION=False):

@@ -437,6 +437,25 @@ miniQMT 内部统一使用 `000001.SZ` / `600036.SH` / `920118.BJ` 格式。用�
 
 新版 baostock(0.9.x) 收紧了访问格式与行为，本项目已统一适配（见 [baostock_helper.py](https://github.com/weihong-su/miniQMT/blob/main/baostock_helper.py)）：登录前自动应用 `BAOSTOCK_API_KEY`（旧版 0.8.x 无 `set_API_key` 时自动跳过、匿名访问），复权类型归一化为 baostock 接受的 `'1'/'2'/'3'`，登录/查询错误码显式校验并对激活/权限类错误补充可读提示，且 baostock 失败时自动降级到 Mootdx，不阻塞主循环。依赖约束为 `baostock>=0.9.1`（仅在显式开启 baostock 功能时需要）。
 
+### autobuy 专用行情恢复与历史灾备
+
+以下项仅供自动选股使用，与主程序 Tushare → Mootdx 路径独立。所有参数在根 `config.py` 中集中定义；表中只有明确标注环境变量的项可由 `.env` 覆盖。
+
+| 配置项 | 默认值 / 设置方式 | 用途 |
+| --- | --- | --- |
+| `AUTOBUY_MARKET_FAILURE_LIMIT` / `AUTOBUY_MARKET_RETRY_NODES` | `3` / `3`，代码常量 | 故障阈值、每次最多尝试节点数 |
+| `AUTOBUY_MARKET_COOLDOWN_SECONDS` / `AUTOBUY_MARKET_MAX_COOLDOWN_SECONDS` | `60` / `300`，代码常量 | 节点及能力冷却 |
+| `AUTOBUY_MARKET_RECOVERY_SECONDS` / `AUTOBUY_MARKET_RECOVERY_DAILY_LIMIT` | `300` / `24`，代码常量 | 快重试耗尽后的受限恢复 |
+| `AUTOBUY_HISTORY_URL` | 空，环境变量 | 本机启用时使用 `http://127.0.0.1:18089` |
+| `AUTOBUY_HISTORY_COLLECTOR_HOST` | 空，环境变量 | 指定唯一主采集机的实际计算机名 |
+| `AUTOBUY_HISTORY_AUTO_PREWARM` | `false`，环境变量 | 短窗口冷缓存按交易日批量准备 |
+| `AUTOBUY_HISTORY_API_KEY` / `AUTOBUY_HISTORY_KEY_FILE` | 空 / `data/.autobuy_history_key`，环境变量 | 独立读取凭证；不使用交易 Token |
+| `AUTOBUY_HISTORY_DB` | `data/sector_autobuy/tushare_history.db`，环境变量 | 历史服务独立 SQLite 库 |
+| `AUTOBUY_HISTORY_PORT` / `AUTOBUY_HISTORY_TIMEOUT_SECONDS` | `18089` / `10`，代码常量 | 默认端口及单次 HTTP 请求超时 |
+| `AUTOBUY_HISTORY_INTERVAL_SECONDS` / `AUTOBUY_HISTORY_CACHE_DAYS` | `1.3` / `7`，代码常量 | 服务内串行请求间隔及窗口缓存保留 |
+
+本机部署使用一份上游 Token，行情 worker 只接收读取凭证；本服务不能约束旧版其它电脑或主程序既有直连。修改后重启相关进程，盘中完整性与交易预算保持有效。完整步骤见[行情容错部署](autobuy-data-resilience.md)，诊断命令为 `miniqmt.bat autobuy-market-status`。
+
 ### 行情源健康评分参数
 
 第一阶段为轻量内存版健康评分，不落库，系统重启后样本清空。当前默认启用严格门禁，持仓监控会按评分与数据源策略判断行情是否可参与交易信号检测。

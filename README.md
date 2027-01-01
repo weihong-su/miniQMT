@@ -22,6 +22,8 @@
 
 **主分支补丁（2026-12-28）**：大 QMT 执行器升级至 `2026.12.28.1`，补齐订单查询兼容、柜台关联诊断和查询健康状态；联合扫描减少重复复制、数组分配及未使用指标计算。完整回归 4881 次全部通过。大 QMT 脚本须在模型编辑器中替换、保存编译并重启；保留原机当前数据库与在途委托证据，详见[IPC 更新说明](docs/site/miniqmt/qmt-ipc-fallback.md)。
 
+**自动选股行情容错补丁（2027-01-01）**：autobuy 支持 Mootdx 请求后换节点、能力熔断和受限持续恢复，并经本机独立历史服务使用 Tushare 灾备。单 Token 的上游请求在服务内统一限流和缓存；本轮只部署本机，历史恢复不替代盘中板块行情。原交易时效、防重和主程序数据源保持不变。含控制台同步的最终完整回归 40 组、5039 次执行全部通过，去重 3354 个测试 ID。参见[部署与诊断](docs/site/miniqmt/autobuy-data-resilience.md)及[落地验收](docs/plans/autobuy_market_resilience_report_20270101.md)。
+
 miniQMT 是一个专为A股市场设计的**无人值守量化交易系统**,集成了自动化交易策略执行、智能持仓管理、动态止盈止损等功能。系统采用双层存储架构和线程自愈机制,可7x24小时稳定运行。
 
 ### 🎯 核心优势
@@ -160,6 +162,16 @@ python scripts/_launcher.py menu  # 等效命令
 
 
 尾盘共振、缠论与联合任务的缓存预热使用独立 600 秒预算，盘中仍在 14:20 截止；交易扫描保留 120 秒信号有效期与 20 秒提交预留，默认扫描上限 300 秒不代表实际可运行 300 秒。等待预热重试时，控制台保留“等待有限重试”，下次任务显示实际重试时间。修改调度、预算或筛选配置后需重启 autobuy 父进程；仅扫描计算代码更新由后续新建的行情子进程加载。详见[扫描预算与生效方式](docs/site/miniqmt/autobuy.md#joint-scan-timeout)。
+
+自动选股行情诊断在 **[2] → [w] → [f/g/h]**：分别查看行情源状态、只读验证 Mootdx、只读验证历史灾备。也可直接运行：
+
+```powershell
+.\miniqmt.bat autobuy-market-status
+.\miniqmt.bat autobuy-market-check --fail-first-node --output logs/mootdx_probe.json
+.\miniqmt.bat autobuy-market-check --gateway --output logs/history_probe.json
+```
+
+`autobuy-history-serve` 前台运行已有本机历史服务；已有 Windows 恢复任务时不要重复启动。历史服务使用独立读取密钥，不使用交易 API Token；完整配置见[单 Token 部署](docs/site/miniqmt/autobuy-data-resilience.md)。
 
 网关 IPC 控制命令（命令行默认预览，停机后才应用配置）：
 

@@ -92,6 +92,12 @@ web1.0 是 miniQMT 当前的 Flask 直连监控界面，由 `web_server.py` 启�
 
 更新预热预算或调度代码后，按原账号、选股方式和模拟/实盘模式重启 autobuy 父进程；刷新网页或仅重建行情子进程不能使父进程加载修改。
 
+### 自动选股行情容错
+
+自动选股的 Mootdx 节点恢复与本机 Tushare 历史灾备属于独立 autobuy 服务。网页交易接口在线不能证明选股行情就绪；从控制台 **[2] → [w] → [f/g/h]** 查看状态、Mootdx 只读验证及历史灾备只读验证，命令为 `miniqmt.bat autobuy-market-status` 和 `miniqmt.bat autobuy-market-check --gateway`。
+
+历史服务读取密钥与网页 `QMT_API_TOKEN` 分开；不在网页填写 Tushare Token。本轮只部署本机，缺失盘中必要行情仍阻断交易。详见[行情容错部署](../docs/site/miniqmt/autobuy-data-resilience.md)。
+
 ### 联合扫描超时与状态核对
 
 自动买入的扫描进度和结果在控制台 **[2] → [w] → [6]/[7]** 或 `data/.autobuy_status.json` 查看。核对 `last_buy_result.status` 与 `last_buy_at`，顶层 `completed` 可能仅表示预热或维护完成。扫描超时没有完整报告，不能解释为“没有信号”，页面连接正常或没有成交流水也不能证明任务成功。

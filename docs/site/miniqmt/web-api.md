@@ -90,6 +90,8 @@ IPC 实盘模式返回下列结构，其他模式下 `ipc` 可为空：
 
 ## 行情源健康 {#market-health}
 
+`/api/market/health` 属于主程序持仓行情评分，不提供 autobuy 独立行情恢复状态。自动选股的节点冷却及本机历史服务请使用 `miniqmt.bat autobuy-market-status` 或控制台 [2] → [w] → [f/g/h]；历史服务的 `/health`、`/history` 等接口使用独立读取凭证，并非 Flask 交易 API。健康检查只验证存活和鉴权，不能代替历史、板块及当日报价完整性；部署见[行情容错说明](autobuy-data-resilience.md)。
+
 `GET /api/market/health` 返回内存中的行情源健康快照，不触发行情请求、不落库，重启后样本清空。当前默认 `MARKET_HEALTH_OBSERVE_ONLY = False`，持仓监控会按健康评分与数据源策略判断行情是否可参与交易信号检测；如需只观察不拦截，可显式改为 `True`。
 
 典型返回：

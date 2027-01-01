@@ -32,7 +32,7 @@ class WorkerIssueHandler(logging.Handler):
         import config
         message = record.getMessage()
         for key, value in os.environ.items():
-            if value and any(word in key.upper() for word in ("TOKEN", "PASSWORD", "SECRET", "CREDENTIAL")):
+            if value and any(word in key.upper() for word in ("TOKEN", "PASSWORD", "SECRET", "CREDENTIAL", "API_KEY")):
                 message = message.replace(value, "***")
         message = message[:config.AUTOBUY_WORKER_ISSUE_MAX_CHARS]
         key = (record.levelname, message)
@@ -66,7 +66,8 @@ def candidate_scan(request):
               "passed": 0, "chosen": [], "decisions": [], "market_filter": {}}
     if not codes:
         return result
-    dm = get_data_manager()
+    from .market_data import AutoBuyMarketData
+    dm = AutoBuyMarketData(get_data_manager())
     try:
         market_ok, reason = MarketIndexFilter(
             dm, min_up_count=getattr(cfg, "min_index_ma5_up_count", 1)
@@ -122,7 +123,15 @@ def main():
             result = candidate_scan(request)
         elif kind == "calendar":
             import trade_calendar
-            result = trade_calendar.refresh(today=now.date())
+            import config
+            if config.AUTOBUY_HISTORY_URL:
+                import time
+                from .history_client import fetch_calendar
+                deadline = time.monotonic()+request["timeout_seconds"]
+                result = trade_calendar.refresh(today=now.date(), fetcher=lambda start, end:
+                    fetch_calendar(start, end, deadline))
+            else:
+                result = trade_calendar.refresh(today=now.date())
         else:
             from .sector.config import AppConfig
             from .sector.provider import MootdxProvider

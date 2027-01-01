@@ -354,3 +354,94 @@ class TestRecoveryInstallation(unittest.TestCase):
                 supervisor.recover(directory)
             self.assertTrue(spawn.call_args.kwargs["creationflags"] & subprocess_console_flag())
             self.assertIn("--console", spawn.call_args.args[0])
+
+
+class TestMarketConsole(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.output = io.StringIO()
+        self.sector = AppConfig()
+        self.sector.scan.history_cache_path = str(self.root / "history.pkl")
+        for control in (
+            patch.object(launcher, "PROJECT_ROOT", self.root),
+            patch.object(launcher, "_sector_config", return_value=self.sector),
+            patch.object(config, "AUTOBUY_HISTORY_URL", "http://127.0.0.1:18089"),
+            patch.object(config, "TUSHARE_TOKEN", "upstream-secret"),
+            patch("autobuy.market_recovery.access_key", return_value="reader-secret"),
+            patch("sys.stdout", self.output)):
+            control.start()
+            self.addCleanup(control.stop)
+
+    def test_unconfigured_history_status_does_not_access_network(self):
+        with patch.object(config, "AUTOBUY_HISTORY_URL", ""), \
+             patch("urllib.request.urlopen") as request:
+            self.assertEqual(launcher.cmd_autobuy_market_status(None), 0)
+        request.assert_not_called()
+        self.assertIn("未配置", self.output.getvalue())
+
+    def test_status_authenticates_with_reader_key_and_hides_diagnostics(self):
+        write_json(self.root / "market_health.json", {
+            "history|node": {"until": 4102444800, "detail": "upstream-secret"}})
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps({
+            "service": "autobuy-history", "version": 1, "mode": "history-only"}).encode()
+        with patch("urllib.request.urlopen", return_value=response) as request:
+            self.assertEqual(launcher.cmd_autobuy_market_status(None), 0)
+        sent = request.call_args.args[0]
+        self.assertEqual(sent.get_header("X-autobuy-data-token"), "reader-secret")
+        self.assertEqual(sent.full_url, config.AUTOBUY_HISTORY_URL + "/health")
+        self.assertEqual(request.call_args.kwargs["timeout"], config.AUTOBUY_HISTORY_TIMEOUT_SECONDS)
+        text = self.output.getvalue()
+        self.assertIn("冷却记录", text)
+        self.assertNotIn("upstream-secret", text)
+        self.assertNotIn("reader-secret", text)
+
+    def test_status_failure_is_nonzero_without_printing_exception_secrets(self):
+        with patch("urllib.request.urlopen", side_effect=OSError("reader-secret upstream-secret")):
+            self.assertEqual(launcher.cmd_autobuy_market_status(None), 1)
+        self.assertNotIn("reader-secret", self.output.getvalue())
+        self.assertNotIn("upstream-secret", self.output.getvalue())
+
+    def test_missing_reader_key_never_sends_upstream_token(self):
+        with patch("autobuy.market_recovery.access_key", return_value=""), \
+             patch("urllib.request.urlopen") as request:
+            self.assertEqual(launcher.cmd_autobuy_market_status(None), 1)
+        request.assert_not_called()
+
+    def test_market_probe_preserves_failure_and_runs_in_project_root(self):
+        args = SimpleNamespace(gateway=False, fail_first_node=True, output="logs/probe result.json")
+        with patch.object(launcher.subprocess, "run", return_value=SimpleNamespace(returncode=7)) as run:
+            self.assertEqual(launcher.cmd_autobuy_market_check(args), 7)
+        command = run.call_args.args[0]
+        self.assertIn(str(self.root / "scripts" / "verify_autobuy_market.py"), command)
+        self.assertIn("--fail-first-node", command)
+        self.assertNotIn("--gateway", command)
+        self.assertEqual(command[-2:], ["--output", args.output])
+        self.assertEqual(run.call_args.kwargs["cwd"], str(self.root))
+
+    def test_gateway_probe_cli_preserves_arguments(self):
+        with patch.object(sys, "argv", ["miniqmt.bat", "autobuy-market-check", "--gateway",
+                                      "--output", "logs/result.json"]), \
+             patch.object(launcher, "cmd_autobuy_market_check", return_value=0, create=True) as check:
+            self.assertEqual(launcher.main(), 0)
+        self.assertTrue(check.call_args.args[0].gateway)
+        self.assertEqual(check.call_args.args[0].output, "logs/result.json")
+
+    def test_history_serve_delegates_to_existing_loopback_server(self):
+        with patch.object(launcher.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
+            self.assertEqual(launcher.cmd_autobuy_history_serve(None), 0)
+        self.assertEqual(run.call_args.args[0], [sys.executable, "-B", "-m", "autobuy.history_gateway"])
+        self.assertEqual(run.call_args.kwargs["cwd"], str(self.root))
+
+    def test_tail_menu_routes_all_market_shortcuts(self):
+        with patch.object(launcher, "input", side_effect=["f", "g", "h", "b"]), \
+             patch.object(launcher, "cmd_autobuy_market_status", return_value=0, create=True) as status, \
+             patch.object(launcher, "cmd_autobuy_market_check", return_value=0, create=True) as check:
+            self.assertEqual(launcher.cmd_sector_autobuy_menu(None), 0)
+        status.assert_called_once()
+        self.assertEqual(check.call_count, 2)
+        self.assertTrue(check.call_args_list[0].args[0].fail_first_node)
+        self.assertFalse(check.call_args_list[0].args[0].gateway)
+        self.assertTrue(check.call_args_list[1].args[0].gateway)

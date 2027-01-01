@@ -179,6 +179,14 @@ graph LR
 
 ---
 
+## 自动选股行情恢复（2027-01-01）
+
+本层只供 autobuy 使用：候选池通过 `autobuy/market_data.py` 适配，尾盘共振与缠论继续使用 `sector/provider.py`。Provider 在请求失败后丢弃坏连接、有限切换节点；`market_recovery.py` 保存按能力的冷却，runtime 在预算内安排跨任务恢复。
+
+个股完整历史失效时，`history_client.py` 通过独立读取密钥访问本机 `history_gateway.py`。历史服务统一调用 Tushare，使用 SQLite 缓存、限流和并发去重；`history_bulk.py` 按交易日分页准备全市场日线及因子，以完整日为检查点续传。
+
+当日必要报价、全 A 指数或通达信板块仍按既有完整性要求核验，历史服务存活不构成交易就绪。主程序 DataManager、持仓监控与下单通道不接入该层；单 Token 的其它旧程序直连也不受本服务自动约束。部署及能力边界见[自动选股行情容错](docs/site/miniqmt/autobuy-data-resilience.md)。
+
 ## 模块设计
 
 ### 模块依赖关系

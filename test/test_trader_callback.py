@@ -1430,13 +1430,20 @@ class TestTraderCallback(TestBase):
         """
         self.pm.stop_flag = False
         rounds = {"sleep": 0}
+        caller_tid = threading.get_ident()
+        real_sleep = time.sleep
 
         def _fake_sleep(_seconds):
+            if threading.get_ident() != caller_tid:
+                return real_sleep(_seconds)
             rounds["sleep"] += 1
-            self.pm.stop_flag = True  # 跑完一轮立即退出，避免测试挂死
+            self.pm.stop_flag = True  # 仅由本次监控循环结束测试
 
+        from types import SimpleNamespace
+        scoped_time = SimpleNamespace(**vars(time))
+        scoped_time.sleep = _fake_sleep
         with patch.object(config, "is_trade_time", return_value=True), \
-             patch("time.sleep", side_effect=_fake_sleep), \
+             patch("position_manager.time", scoped_time), \
              patch.object(self.pm, "get_all_positions", return_value=pd.DataFrame()), \
              patch.object(self.pm, "check_pending_orders_timeout") as mock_check:
             self.pm._position_monitor_loop()

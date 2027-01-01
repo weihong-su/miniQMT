@@ -6,6 +6,12 @@
 
 ---
 
+## 自动选股行情容错（2027-01-01）
+
+自动选股的 Mootdx 采集支持请求后换节点、能力熔断、持续恢复和单采集机 Tushare 历史灾备。该机制只影响 autobuy，不改变主程序行情和交易通道。单个 Token 由指定主采集机使用，其它选股实例读取缓存；部署、限制和验收见[行情容错与单 Token 部署](autobuy-data-resilience.md)。
+
+诊断入口：**[2] → [w] → [f/g/h]**，对应 `autobuy-market-status`、Mootdx 只读验证和历史灾备只读验证。可通过 `miniqmt.bat autobuy-market-check --gateway --output logs/history_probe.json` 生成带日期及实际来源的报告。网页交易接口正常不等于行情已就绪；本轮仅部署本机，其它公网实例尚未迁移。
+
 ## 工作流程
 
 ```text

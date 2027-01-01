@@ -238,7 +238,7 @@ class AutoBuyRuntime:
             self._last_idle_stamp = stamp
             issue = DEPENDENCY_MESSAGES.get(dependency, dependency)
             level = logging.INFO if dependency in ("ready", "manual", "unverified") else logging.WARNING
-            logger.log(level, "%s服务等待: 下次=%s；缓存=%s %s；接口=%s",
+            logger.log(level, "%s服务等待: 下次=%s；缓存=%s %s；交易接口=%s",
                        self.strategy_label, self.state.get("next_task", "计算中"), cache.get("asof", "未准备"),
                        "就绪" if cache.get("ready") else "未就绪",
                        "正常" if dependency == "ready" else issue)
@@ -364,6 +364,21 @@ class AutoBuyRuntime:
                 message = message.replace(secret, "***")
         return "行情子进程退出码 %s: %s" % (returncode, message[-config.AUTOBUY_WORKER_ISSUE_MAX_CHARS:])
 
+    def _worker_environment(self, kind):
+        """只把历史服务读取凭证交给选股进程，集中模式不传上游 Token。"""
+        env = {key: value for key, value in os.environ.items()
+               if not any(word in key.upper() for word in ("TOKEN", "PASSWORD", "SECRET", "CREDENTIAL", "API_KEY"))}
+        env.pop("QMT_ACCOUNT_ID", None)
+        if config.AUTOBUY_HISTORY_URL:
+            from .market_recovery import access_key
+            env.update(AUTOBUY_HISTORY_URL=config.AUTOBUY_HISTORY_URL,
+                       AUTOBUY_HISTORY_API_KEY=access_key())
+        elif kind in ("calendar", "candidate_scan") and config.TUSHARE_TOKEN:
+            env["TUSHARE_TOKEN"] = config.TUSHARE_TOKEN
+        env.update(ENABLE_XTQUANT_MANAGER="false", ENABLE_QMT_IPC_FALLBACK="false",
+                   ENABLE_QMT_RPC_FALLBACK="false")
+        return env
+
     def worker(self, kind, now=None, timeout=None):
         """仅行情和维护准备进入可回收子进程，交易始终由服务主进程提交。"""
         if self.stop_event.is_set():
@@ -403,12 +418,7 @@ class AutoBuyRuntime:
             if self.sector_cfg is not None:
                 payload["settings"] = self.sector_cfg.as_dict()
             write_json(directory / "request.json", payload)
-            env = {key: value for key, value in os.environ.items()
-                   if not any(word in key.upper() for word in ("TOKEN", "PASSWORD", "SECRET", "CREDENTIAL"))}
-            env.pop("QMT_ACCOUNT_ID", None)
-            if kind in ("calendar", "candidate_scan") and config.TUSHARE_TOKEN:
-                env["TUSHARE_TOKEN"] = config.TUSHARE_TOKEN
-            env.update(ENABLE_XTQUANT_MANAGER="false", ENABLE_QMT_IPC_FALLBACK="false", ENABLE_QMT_RPC_FALLBACK="false")
+            env = self._worker_environment(kind)
             env.update(MINIQMT_DISABLE_DOTENV="1", ENABLE_SIMULATION_MODE="true", PYTHONUTF8="1",
                        MINIQMT_LOG_FILE=str(directory / "core.log"),
                        MINIQMT_AUTOBUY_LOG_PATH=str(directory / "worker.log"))
@@ -786,12 +796,15 @@ class AutoBuyRuntime:
                     cutoff = datetime.combine(now.date(), datetime.strptime(
                         config.AUTOBUY_PREWARM_CUTOFF, "%H:%M").time())
                     timeout = min(timeout, (cutoff - now).total_seconds())
+                if str(slot).startswith("recovery-"):
+                    timeout = min(timeout, self._market_recovery_budget)
                 value = self.worker(kind, now, timeout)
                 if kind == "calendar":
                     trade_calendar.clear_cache()
                     if value.get("degraded"):
                         raise RuntimeError("交易日历刷新失败，保留原有缓存并展示降级")
                 elif not self.cache_ready(now):
+                    self.publish(market_data_stats=value)
                     raise RuntimeError("预热未达到就绪条件，保留检查点等待补齐")
                 result = {"status": "completed", kind: value}
             self._finish(key, result)
@@ -804,9 +817,40 @@ class AutoBuyRuntime:
             self._finish(key, {"status": "cancelled"})
         except Exception as exc:
             row = self.store.get_job(key)
-            retry = row["attempts"] < config.AUTOBUY_PREWARM_MAX_ATTEMPTS
+            retry = (not str(slot).startswith("recovery-")
+                     and row["attempts"] < config.AUTOBUY_PREWARM_MAX_ATTEMPTS)
             self._finish(key, {"status": "failed", "error": str(exc)}, retry=retry)
         return True
+
+    def recover_market_data(self, now):
+        """有限快重试耗尽后低频续传，不占用尾盘决策窗口。"""
+        current = now.strftime("%H:%M")
+        if (self.sector_cfg is None or self.stop_event.is_set()
+                or current < config.AUTOBUY_PREWARM_TIMES[0]
+                or config.AUTOBUY_PREWARM_CUTOFF <= current < config.AUTOBUY_PREWARM_TIMES[-1]
+                or self.cache_ready(now)):
+            return False
+        bucket = int(now.timestamp()) // config.AUTOBUY_MARKET_RECOVERY_SECONDS
+        if getattr(self, "_last_market_recovery", None) == bucket:
+            return False
+        with self.store._lock:
+            attempts = self.store.conn.execute(
+                "SELECT COUNT(*) FROM autobuy_jobs WHERE trade_date=? AND kind='prewarm' AND job_key LIKE ?",
+                (now.strftime("%Y-%m-%d"), self.identity+"|prewarm|%|recovery-%")).fetchone()[0]
+        if attempts >= config.AUTOBUY_MARKET_RECOVERY_DAILY_LIMIT:
+            return False
+        self._last_market_recovery = bucket
+        self.publish(market_recovery_next_at=(now+timedelta(seconds=
+            config.AUTOBUY_MARKET_RECOVERY_SECONDS)).isoformat())
+        budget = config.AUTOBUY_PREWARM_TIMEOUT_SECONDS
+        for slot in self.sector_cfg.schedule.daily_times:
+            target = datetime.combine(now.date(), datetime.strptime(slot, "%H:%M").time())
+            if target > now:
+                budget = min(budget, (target-now).total_seconds()-config.AUTOBUY_SUBMIT_RESERVE_SECONDS)
+        if budget <= 0:
+            return False
+        self._market_recovery_budget = budget
+        return self.run_data_job("prewarm", "recovery-"+str(bucket), now)
 
     def process_prewarm_request(self, now):
         request = read_json(self.prewarm_path)
@@ -904,6 +948,12 @@ class AutoBuyRuntime:
 
     def next_task(self, now):
         events = []
+        recovery = self.state.get("market_recovery_next_at")
+        if recovery and not self.state.get("cache", {}).get("ready"):
+            target = datetime.fromisoformat(recovery)
+            if target > now and (target.strftime("%H:%M") < config.AUTOBUY_PREWARM_CUTOFF
+                                 or target.strftime("%H:%M") >= config.AUTOBUY_PREWARM_TIMES[-1]):
+                events.append((target, "行情恢复检查"))
         retry = self._next_prewarm_retry(now)
         if retry is not None:
             events.append((retry, "缓存预热重试"))
@@ -983,6 +1033,8 @@ class AutoBuyRuntime:
                             if slot < config.AUTOBUY_PREWARM_CUTOFF else current >= slot)
                 if eligible and self.run_data_job("prewarm", slot, now):
                     return
+            if self._next_prewarm_retry(now) is None and self.recover_market_data(now):
+                return
         if (config.ENABLE_DB_MAINTENANCE and now.strftime("%H:%M:%S") >= config.DB_MAINTENANCE_TIME
                 and not config.is_market_hours()):
             if self.run_data_job("maintenance", "daily", now):

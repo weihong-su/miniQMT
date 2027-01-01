@@ -4,6 +4,12 @@
 
 > 本目录(`autobuy/`)集中存放本模块的代码、配置与说明文档。运行数据仍写入项目根目录下的 `data/` 与 `logs/`。
 
+## 自动选股行情容错（2027-01-01）
+
+Mootdx 取数失败后支持换节点、能力熔断和持续恢复；Tushare 历史灾备采用单采集机，客户端只拿独立读取密钥。该机制不修改主程序行情或下单通道，盘中必要行情缺失仍停止本轮。部署见[行情容错与单 Token 部署](../docs/site/miniqmt/autobuy-data-resilience.md)。
+
+控制台 **[2] → [w] → [f/g/h]** 提供行情状态和两路只读验证，也可运行 `miniqmt.bat autobuy-market-status`、`miniqmt.bat autobuy-market-check --gateway`。前台服务使用 `autobuy-history-serve`，已有恢复任务时不重复启动；实际来源和截止日以 JSON 验证报告为准。
+
 ## 架构(方案 B:独立进程)
 
 ```
@@ -12,7 +18,7 @@ python -m autobuy.app  (独立进程, 由 miniqmt.bat [j] 启动)
   ├ 候选池筛选(多表并集)          ── 读 ──► C:\github-repo\stockquant\chan.db
   ├ 大盘指数门禁                  ── 读 ──► 999999 / 399001 / 399005 日线 MA5
   ├ 防重过滤(前置)                ── 读 ──► 运行中 web /api/positions
-  ├ 条件检查 + 评分(默认)/随机惰性 ── 子进程 ──► data_manager / xtdata
+  ├ 条件检查 + 评分(默认)/随机惰性 ── 子进程 ──► market_data / Provider / xtdata
   └ HTTP 下单 + 记录              ── POST ──► 运行中 web /api/actions/execute_buy
                                   ── 读写 ──► data/autobuy.db (买入历史/决策日志)
 ```

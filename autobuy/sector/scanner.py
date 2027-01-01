@@ -219,6 +219,8 @@ class MarketPullbackScanner:
 
         progress = getattr(self.provider, "progress", lambda *args: None)
         sectors_meta, stock_names = self.provider.discover_universes()
+        if is_live_intraday and getattr(self.provider, "_universe_degraded", False) is True:
+            raise RuntimeError("通达信板块范围不完整，历史股票列表不能替代盘中选股")
         progress("mappings", 0, 1)
         stock_to_ind, stock_to_concepts = self.provider.load_sector_stock_mappings(sectors_meta)
         progress("mappings", 1, 1)

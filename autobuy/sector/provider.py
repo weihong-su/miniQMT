@@ -117,6 +117,10 @@ class MootdxProvider:
         self._all_adapters: List[Any] = []
         self._worker_counter = 0
         self._quote_stats = {}
+        from autobuy.market_recovery import shared_state
+        self._recovery = shared_state(str(Path(cfg.scan.history_cache_path).parent / "market_health.json"))
+        self._diagnostic_keys = set()
+        self._history_end_date = None
 
         self._history_cache: Dict[str, pd.DataFrame] = {}
         self._history_cache_loaded = False
@@ -135,6 +139,12 @@ class MootdxProvider:
             raise RuntimeError("未配置尾盘行情节点")
         for step in range(len(servers)):
             server = servers[(wid + step) % len(servers)]
+            purpose = getattr(self._tls, "purpose", "connect")
+            if ("%s:%s" % tuple(server) in getattr(self._tls, "tried_nodes", set())
+                    or not self._recovery.available(purpose, "%s:%s" % tuple(server))):
+                continue
+            if time.monotonic() >= self.deadline:
+                raise TimeoutError("行情建连已超过父任务预算")
             quotes = StdQuotes.__new__(StdQuotes)
             quotes.server = quotes.bestip = tuple(server)
             quotes.client = TdxHq_API(heartbeat=False, auto_retry=False, raise_exception=True)
@@ -143,7 +153,7 @@ class MootdxProvider:
                 needs_setup = getattr(transport, "need_setup", False) is True
                 if needs_setup:
                     transport.need_setup = False
-                if not transport.connect(*server, time_out=self.cfg.scan.mootdx_timeout):
+                if not transport.connect(*server, time_out=min(self.cfg.scan.mootdx_timeout, self.deadline-time.monotonic())):
                     raise ConnectionError("行情节点连接失败")
                 if needs_setup:
                     # 通达信新版握手须在未执行旧初始化的全新连接上完成。
@@ -156,7 +166,9 @@ class MootdxProvider:
                 with self._adapters_lock:
                     self._all_adapters.append(quotes)
                 return quotes
-            except Exception:
+            except Exception as exc:
+                self._recovery.failure(purpose, "%s:%s" % tuple(server),
+                    getattr(self._tls, "code", "connect"), "connect", exc)
                 try:
                     quotes.close()
                 except Exception:
@@ -171,6 +183,67 @@ class MootdxProvider:
             adp = self._create_worker_adapter()
             self._tls.adapter = adp
         return adp
+
+    def _drop_adapter(self, adapter):
+        if adapter is None:
+            return
+        if getattr(self._tls, "adapter", None) is adapter:
+            self._tls.adapter = None
+        with self._adapters_lock:
+            if adapter in self._all_adapters:
+                self._all_adapters.remove(adapter)
+        try:
+            adapter.close()
+        except Exception:
+            pass
+
+    def _request(self, purpose, code, operation):
+        from autobuy.market_recovery import node_name
+        self._tls.purpose, self._tls.code = purpose, str(code)
+        if time.monotonic() >= self.deadline:
+            raise TimeoutError("行情请求已超过父任务预算")
+        if not all(self._recovery.available(purpose, key) for key in ("all", "local")):
+            raise RuntimeError(purpose+" 行情能力处于冷却期")
+        last = None
+        self._tls.tried_nodes = set()
+        for _ in range(config.AUTOBUY_MARKET_RETRY_NODES):
+            adapter = None
+            try:
+                if time.monotonic() >= self.deadline:
+                    raise TimeoutError("行情请求已超过父任务预算")
+                self._tls.stage = purpose
+                adapter = self._get_adapter()
+                node = node_name(adapter)
+                if not self._recovery.available(purpose, node):
+                    self._drop_adapter(adapter)
+                    continue
+                result = operation(adapter)
+                self._recovery.success(purpose, node)
+                self._recovery.success(purpose, "all")
+                return result
+            except Exception as exc:
+                last = exc
+                stage = getattr(self._tls, "stage", purpose)
+                node = node_name(adapter)
+                self._tls.tried_nodes.add(node)
+                transport = (isinstance(exc, (OSError, EOFError, TimeoutError))
+                             or type(exc).__name__ == "TdxConnectionError")
+                if transport:
+                    self._recovery.failure(purpose, node, str(code), stage, exc)
+                    self._recovery.failure(purpose, "all", str(code), stage, exc)
+                    self._drop_adapter(adapter)
+                elif purpose == "history":
+                    self._recovery.failure(purpose, "local", str(code), stage, exc)
+                signature = (purpose, node, stage, type(exc).__name__)
+                with self._adapters_lock:
+                    first = signature not in self._diagnostic_keys
+                    self._diagnostic_keys.add(signature)
+                if first:
+                    logger.warning("选股行情异常 source=Mootdx capability=%s node=%s code=%s stage=%s error_type=%s",
+                                   purpose, node, code, stage, type(exc).__name__)
+                if not transport:
+                    raise
+        raise RuntimeError(purpose+" 节点请求失败") from last
 
     def close(self) -> None:
         self.save_history_cache()
@@ -271,11 +344,23 @@ class MootdxProvider:
 
     def discover_universes(self) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
 
-        adp = self._get_adapter()
         self.progress("universe", 0, 2)
-        sh_df = adp.stocks(market=1)
-        self.progress("universe", 1, 2)
-        sz_df = adp.stocks(market=0)
+        self._universe_degraded = False
+        try:
+            sh_df = self._request("stocks", "SH", lambda item: item.stocks(market=1))
+            self.progress("universe", 1, 2)
+            sz_df = self._request("stocks", "SZ", lambda item: item.stocks(market=0))
+        except Exception:
+            if not config.AUTOBUY_HISTORY_URL:
+                raise
+            from autobuy.history_client import fetch_universe
+            rows = fetch_universe(self.deadline)
+            sh_df = pd.DataFrame([dict(code=row["code"][:6], name=row["name"])
+                                  for row in rows if row["code"].endswith(".SH")], columns=["code","name"])
+            sz_df = pd.DataFrame([dict(code=row["code"][:6], name=row["name"])
+                                  for row in rows if row["code"].endswith(".SZ")], columns=["code","name"])
+            self._universe_degraded = True
+            logger.warning("股票列表使用历史服务降级；仅用于历史预热，盘中扫描仍需完整通达信板块")
         self.progress("universe", 2, 2)
 
         for d in (sh_df, sz_df):
@@ -353,22 +438,22 @@ class MootdxProvider:
             mapping = load_tdxhy_industry_map(path)
             if mapping:
                 return mapping
-        payload = bytearray()
-        client = self._get_adapter().client
-        while len(payload) < config.SECTOR_AUTOBUY_MAPPING_MAX_BYTES:
-            if time.monotonic() >= self.deadline:
-                raise TimeoutError("下载行业映射超过扫描时限")
-            response = client.get_report_file("tdxhy.cfg", len(payload))
-            if not isinstance(response, dict):
-                raise RuntimeError("行业映射下载响应无效")
-            chunk = response.get("chunkdata", b"")
-            if response.get("chunksize") != len(chunk):
-                raise RuntimeError("行业映射下载不完整")
-            if not chunk:
-                break
-            payload.extend(chunk)
-        else:
+        def download(adapter):
+            payload = bytearray()
+            while len(payload) < config.SECTOR_AUTOBUY_MAPPING_MAX_BYTES:
+                if time.monotonic() >= self.deadline:
+                    raise TimeoutError("下载行业映射超过扫描时限")
+                response = adapter.client.get_report_file("tdxhy.cfg", len(payload))
+                if not isinstance(response, dict):
+                    raise OSError("行业映射下载响应无效")
+                chunk = response.get("chunkdata", b"")
+                if response.get("chunksize") != len(chunk):
+                    raise OSError("行业映射下载不完整")
+                if not chunk:
+                    return payload
+                payload.extend(chunk)
             raise RuntimeError("行业映射超过允许大小")
+        payload = self._request("mapping", "tdxhy.cfg", download)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".%s.%s.tmp" % (os.getpid(), threading.get_ident())
         try:
@@ -403,10 +488,9 @@ class MootdxProvider:
         for s in sectors:
             name_to_codes.setdefault(s["sector_name"], []).append(s["sector_code"])
 
-        adp = self._get_adapter()
         for blk_file in ("block.dat", "block_gn.dat", "block_fg.dat"):
             try:
-                dfb = adp.block(tofile=blk_file)
+                dfb = self._request("mapping", blk_file, lambda item: item.block(tofile=blk_file))
                 if dfb is None or dfb.empty or "blockname" not in dfb.columns or "code" not in dfb.columns:
                     continue
                 for bname, grp in dfb.groupby("blockname", sort=False):
@@ -431,13 +515,20 @@ class MootdxProvider:
 
     def fetch_index_daily(self, symbol: str, count: Optional[int] = None) -> pd.DataFrame:
         cnt = count or self.cfg.scan.kline_count
-        adp = self._get_adapter()
         market = 0 if str(symbol).startswith("399") else 1
-        for attempt in range(2):
+        try:
+            df = self._request("index", symbol, lambda item: item.index(
+                symbol=symbol, market=market, frequency=9, start=0, offset=cnt))
+            if df is not None and not df.empty:
+                return clean_kline_df(df, is_index=True)
+        except Exception:
+            pass
+        if config.AUTOBUY_HISTORY_URL:
+            from autobuy.history_client import fetch_index_history
+            from autobuy.runtime import completed_day
             try:
-                df = adp.index(symbol=symbol, market=market, frequency=9, start=0, offset=cnt)
-                if df is not None and not df.empty:
-                    return clean_kline_df(df, is_index=True)
+                return fetch_index_history(symbol, cnt,
+                    self._history_end_date or completed_day(datetime.now()), self.deadline)
             except Exception:
                 pass
         return pd.DataFrame()
@@ -504,11 +595,10 @@ class MootdxProvider:
                     stats["repair_budget_exhausted"] = True
                     return {}
                 stats["repair_requests" if repair else "primary_requests"] += 1
-            adp = self._get_adapter()
             rows = {}
             wanted = set(batch)
             try:
-                qdf = adp.quotes(batch)
+                qdf = self._request("quotes", ",".join(batch), lambda item: item.quotes(batch))
                 if qdf is not None and not qdf.empty:
                     for _, r in qdf.iterrows():
                         try:
@@ -578,23 +668,43 @@ class MootdxProvider:
 
 
     def fetch_stock_daily(self, code, count):
-        """在同一已握手连接上取除权数据，复用 Mootdx 的纯计算复权算法。"""
-        from mootdx.tools.reversion import reversion
-        adapter = self._get_adapter()
-        daily = adapter.bars(symbol=code, frequency=9, start=0, offset=count, adjust="")
-        if daily is None or daily.empty:
-            return pd.DataFrame()
-        xdxr = adapter.xdxr(symbol=code)
-        if not isinstance(xdxr, pd.DataFrame):
-            raise RuntimeError("除权行情查询失败")
-        if xdxr.empty:
+        """同连接完整复权失败后，从主采集机取得完整历史窗口。"""
+        if time.monotonic() >= self.deadline:
+            raise TimeoutError("个股历史已超过父任务预算")
+        def fetch(adapter):
+            from mootdx.tools.reversion import reversion
+            self._tls.stage = "bars"
+            daily = adapter.bars(symbol=code, frequency=9, start=0, offset=count, adjust="")
+            if daily is None or daily.empty:
+                return pd.DataFrame()
+            self._tls.stage = "xdxr"
+            xdxr = adapter.xdxr(symbol=code)
+            if not isinstance(xdxr, pd.DataFrame):
+                raise OSError("除权行情查询失败")
+            if xdxr.empty:
+                return daily
+            self._tls.stage = "reversion"
+            daily = daily.copy()
+            daily["volume"] = daily["vol"] if "vol" in daily else daily["volume"]
+            daily.index = pd.to_datetime(daily["datetime"] if "datetime" in daily else daily["date"])
+            daily = reversion(daily, xdxr, "qfq")
+            daily["date"] = daily.index.strftime("%Y-%m-%d")
             return daily
-        daily = daily.copy()
-        daily["volume"] = daily["vol"] if "vol" in daily else daily["volume"]
-        daily.index = pd.to_datetime(daily["datetime"] if "datetime" in daily else daily["date"])
-        daily = reversion(daily, xdxr, "qfq")
-        daily["date"] = daily.index.strftime("%Y-%m-%d")
-        return daily
+        try:
+            daily = self._request("history", code, fetch)
+            if daily is not None and not daily.empty:
+                return daily
+            if not config.AUTOBUY_HISTORY_URL:
+                return pd.DataFrame()
+        except Exception:
+            if not config.AUTOBUY_HISTORY_URL:
+                raise
+        if time.monotonic() >= self.deadline:
+            raise TimeoutError("历史降级已超过父任务预算")
+        from autobuy.history_client import fetch_history
+        from autobuy.runtime import completed_day
+        end = self._history_end_date or completed_day(datetime.now())
+        return fetch_history(code, count, end, self.deadline)
 
     def fetch_stocks_daily_fast(
         self,
@@ -605,6 +715,8 @@ class MootdxProvider:
     ) -> Tuple[Dict[str, pd.DataFrame], Dict[str, Any]]:
 
         self.load_history_cache()
+        from autobuy.runtime import completed_day
+        self._history_end_date = completed_day(now_dt)
         all_codes = sorted(stock_names.keys())
         today_str = now_dt.strftime("%Y-%m-%d")
         previous_date = trade_calendar.previous_trading_day(now_dt).strftime("%Y-%m-%d")
@@ -678,6 +790,7 @@ class MootdxProvider:
                         "amount": q["amount"],
                     }])
                     stitched = pd.concat([cached, today_row], ignore_index=True)
+                    stitched.attrs.update(cached.attrs, live_source="Mootdx")
                     result_dfs[code] = stitched
                     stats["cache_hits"] += 1
                     continue
@@ -704,10 +817,11 @@ class MootdxProvider:
                 if df is not None and not df.empty:
                     df = df.copy()
                     raw_volume = df["vol"] if "vol" in df else df["volume"]
-                    df["volume"] = pd.to_numeric(raw_volume, errors="coerce") * config.SECTOR_AUTOBUY_VOLUME_MULTIPLIER
+                    df["volume"] = pd.to_numeric(raw_volume, errors="coerce") * (1 if df.attrs.get("volume_unit") == "shares" else config.SECTOR_AUTOBUY_VOLUME_MULTIPLIER)
                 if df is None or df.empty:
                     return code, None
                 cdf = clean_kline_df(df, is_index=False)
+                cdf.attrs.update(df.attrs)
                 if cdf.empty:
                     return code, None
                 to_cache = (cdf if cache_today else cdf[cdf["date"] < today_str]).tail(k_cnt).reset_index(drop=True)
@@ -766,6 +880,10 @@ class MootdxProvider:
                 coverage >= config.AUTOBUY_CACHE_MIN_COVERAGE_RATIO and time.monotonic() < self.deadline}
             self._cache_dirty = True
         self.save_history_cache()
+        stats["recovery"] = self._recovery.snapshot()
+        stats["history_sources"] = {source: sum(
+            frame.attrs.get("source", "Mootdx") == source for frame in result_dfs.values())
+            for source in ("Mootdx", "Tushare")}
         stats["valid_stocks"] = len(result_dfs)
         stats["missing_stocks"] = max(0, len(target_codes) - len(result_dfs))
         stats["cache_issues"] = issues

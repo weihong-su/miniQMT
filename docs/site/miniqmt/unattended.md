@@ -26,6 +26,14 @@ miniQMT 支持长期持续运行，通过线程健康监控实现自动恢复，
 
 完整回归、90 天虚拟时钟、资源及真实行情预热已验收；7 天实机连续运行仍需部署环境执行。恢复任务不代管 Windows 或 QMT 登录，详见[自动买入常驻运行](autobuy.md#unattended-runtime)。
 
+## 自动选股行情恢复与本机历史服务
+
+autobuy 的行情故障分两层恢复：Provider 在请求内丢弃坏连接并有限切节点；快速预热重试耗尽后，runtime 每 300 秒安排受限恢复，每日最多 24 个任务，继续保留检查点、完整快照和交易保护窗口。
+
+本机 Tushare 历史服务独立运行，统一限流与缓存。当前部署的 Windows 任务使用当前用户交互令牌、最小权限及每分钟触发，因此需要用户登录；已验证服务进程退出后约 56 秒自动恢复。该任务与 autobuy 父进程恢复任务分开，人工停止父进程不会停掉历史服务。
+
+使用 `miniqmt.bat autobuy-market-status` 检查读取鉴权，再用 `autobuy-market-check --gateway` 核验真实历史样本。历史服务在线不能证明盘中板块可用，也不能恢复过期买点；其它公网机器本轮未部署。配置及停止、回滚方式见[行情容错部署](autobuy-data-resilience.md)。
+
 ## 线程自愈机制
 
 `ThreadHealthMonitor`（[thread_monitor.py](https://github.com/weihong-su/miniQMT/blob/main/thread_monitor.py)）每 60 秒检查所有注册线程的存活状态。
