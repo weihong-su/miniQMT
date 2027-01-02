@@ -25,6 +25,8 @@ def main():
     config.ENABLE_SIMULATION_MODE = True
     report = dict(at=datetime.now().isoformat(), mode="gateway" if args.gateway else "mootdx",
                   expected_date=completed_day(datetime.now()), samples=[], versions={})
+    from autobuy.calendar_cache import bootstrap_calendar
+    report["calendar"] = bootstrap_calendar(datetime.now(), report["expected_date"])
     for name in ("mootdx", "pytdx", "pandas", "numpy", "tushare"):
         try:
             report["versions"][name] = importlib.metadata.version(name)
@@ -51,7 +53,7 @@ def main():
                     date = str(frame["date"].iloc[-1] if "date" in frame else frame["datetime"].iloc[-1])[:10]
                     report["samples"].append(dict(code=code, bars=len(frame), date=date,
                         source=frame.attrs.get("source", "Mootdx"),
-                        valid=date==report["expected_date"],
+                        valid=date==report["expected_date"] and report["calendar"]["confident"],
                         seconds=round(time.monotonic()-started, 3)))
                 except Exception as exc:
                     report["samples"].append(dict(code=code, valid=False, error_type=type(exc).__name__,

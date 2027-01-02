@@ -130,6 +130,11 @@ def main():
                 deadline = time.monotonic()+request["timeout_seconds"]
                 result = trade_calendar.refresh(today=now.date(), fetcher=lambda start, end:
                     fetch_calendar(start, end, deadline))
+            elif not config.TUSHARE_TOKEN:
+                from .calendar_cache import bootstrap_calendar
+                result = bootstrap_calendar(now)
+                result.update(degraded=not result["confident"], count=result["written"],
+                              updated_at=now.isoformat())
             else:
                 result = trade_calendar.refresh(today=now.date())
         else:

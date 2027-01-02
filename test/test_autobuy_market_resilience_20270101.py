@@ -578,5 +578,159 @@ class TestMootdxReversionCompatibility(unittest.TestCase):
         self.assertEqual(result["close"].tolist(), [10., 5.])
 
 
+
+class TestCalendarColdStart(unittest.TestCase):
+    def setUp(self):
+        import os
+        import trade_calendar
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.database = self.root / "calendar.db"
+        for control in (
+            patch.dict(os.environ, {"MINIQMT_TRADE_CALENDAR_DB": str(self.database), "TUSHARE_TOKEN": ""}),
+            patch.object(config, "TUSHARE_TOKEN", ""),
+            patch.object(config, "AUTOBUY_HISTORY_URL", "")):
+            control.start()
+            self.addCleanup(control.stop)
+        trade_calendar.clear_cache()
+        self.addCleanup(trade_calendar.clear_cache)
+
+    def test_january_second_without_cache_uses_december_last_session(self):
+        from autobuy.runtime import completed_day
+        self.assertEqual(completed_day(datetime(2027, 1, 2, 8, 54)), "2026-12-31")
+
+    def test_new_year_after_publication_cutoff_is_still_closed(self):
+        from autobuy.runtime import completed_day
+        self.assertEqual(completed_day(datetime(2027, 1, 1, 20)), "2026-12-31")
+
+    def test_first_reopening_day_before_close_uses_previous_session(self):
+        from autobuy.runtime import completed_day
+        self.assertEqual(completed_day(datetime(2027, 1, 4, 10)), "2026-12-31")
+
+    def test_real_session_after_cutoff_uses_current_session(self):
+        from autobuy.runtime import completed_day
+        self.assertEqual(completed_day(datetime(2027, 1, 4, 20)), "2027-01-04")
+
+    def test_calendar_bootstrap_never_needs_tushare_import_or_network(self):
+        import sys
+        from autobuy.runtime import completed_day
+        with patch.dict(sys.modules, {"tushare": None}), \
+             patch("trade_calendar._fetch_tushare_rows", side_effect=AssertionError("不应外呼")) as fetch:
+            self.assertEqual(completed_day(datetime(2027, 1, 2, 9)), "2026-12-31")
+        fetch.assert_not_called()
+
+    def test_authoritative_emergency_closure_is_not_overwritten(self):
+        import trade_calendar
+        from autobuy.runtime import completed_day
+        trade_calendar.upsert_calendar([("2027-01-04", 0)], source="tushare")
+        self.assertEqual(completed_day(datetime(2027, 1, 5, 9)), "2026-12-31")
+        self.assertEqual(trade_calendar.is_trading_day_confident("2027-01-04"), (False, True))
+
+    def test_untrusted_weekday_rows_are_replaced_by_snapshot(self):
+        import trade_calendar
+        from autobuy.runtime import completed_day
+        trade_calendar.upsert_calendar([("2027-01-01", 1)], source="weekday_fallback")
+        self.assertEqual(completed_day(datetime(2027, 1, 2, 9)), "2026-12-31")
+        self.assertEqual(trade_calendar.is_trading_day_confident("2027-01-01"), (False, True))
+
+    def run_probe(self, now, sample_date):
+        import importlib.util
+        import sys
+        script = Path(__file__).resolve().parents[1] / "scripts" / "verify_autobuy_market.py"
+        spec = importlib.util.spec_from_file_location("calendar_probe_test", script)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        result = self.root / "report.json"
+        provider = Mock()
+        provider._recovery.snapshot.return_value = {}
+        provider.fetch_stock_daily.return_value = pd.DataFrame({"date": [sample_date] * 85})
+        # 模拟独立校验进程的模块表，避免整库回归先前导入的交易模块污染结果。
+        with patch.dict(sys.modules), \
+             patch.object(sys, "argv", [str(script), "--output", str(result)]), \
+             patch.object(module, "datetime") as clock, \
+             patch("autobuy.sector.provider.MootdxProvider", return_value=provider):
+            for name in ("main", "trading_executor", "position_manager"):
+                sys.modules.pop(name, None)
+            clock.now.return_value = now
+            status = module.main()
+        return status, json.loads(result.read_text(encoding="utf-8"))
+
+    def test_probe_passes_on_tokenless_cold_machine_and_reports_calendar(self):
+        status, report = self.run_probe(datetime(2027, 1, 2, 8, 54), "2026-12-31")
+        self.assertEqual(status, 0)
+        self.assertEqual(report["expected_date"], "2026-12-31")
+        self.assertTrue(report["calendar"]["confident"])
+        self.assertTrue(report["passed"])
+
+    def test_probe_still_rejects_stale_market_data(self):
+        status, report = self.run_probe(datetime(2027, 1, 2, 8, 54), "2026-12-30")
+        self.assertEqual(status, 1)
+        self.assertFalse(report["passed"])
+
+    def test_probe_does_not_certify_dates_outside_calendar_coverage(self):
+        status, report = self.run_probe(datetime(2030, 1, 2, 8, 54), "2030-01-01")
+        self.assertEqual(status, 1)
+        self.assertFalse(report["calendar"]["confident"])
+        self.assertFalse(report["passed"])
+
+
+    def write_snapshot(self, filename, source, rows):
+        import hashlib
+        value = dict(source=source, exchange="SSE", start="2026-12-31", end="2027-01-02",
+                     data=rows, sha256=hashlib.sha256(
+                         json.dumps(rows, separators=(",", ":")).encode()).hexdigest())
+        path = self.root / filename
+        path.write_text(json.dumps(value), encoding="utf-8")
+        return path
+
+    def test_snapshot_with_a_date_gap_is_not_certified(self):
+        path = self.write_snapshot("gap.json", "tushare",
+                                  [["2026-12-31", 1], ["2027-01-02", 0]])
+        with patch.object(config, "AUTOBUY_CALENDAR_SNAPSHOT_FILE", str(path), create=True):
+            status, report = self.run_probe(datetime(2027, 1, 2, 9), "2027-01-01")
+        self.assertEqual(status, 1)
+        self.assertFalse(report["calendar"]["confident"])
+
+    def test_weekday_snapshot_is_not_certified(self):
+        path = self.write_snapshot("weekday.json", "weekday_fallback",
+                                  [["2026-12-31", 1], ["2027-01-01", 1], ["2027-01-02", 0]])
+        with patch.object(config, "AUTOBUY_CALENDAR_SNAPSHOT_FILE", str(path), create=True):
+            status, report = self.run_probe(datetime(2027, 1, 2, 9), "2027-01-01")
+        self.assertEqual(status, 1)
+        self.assertFalse(report["calendar"]["confident"])
+
+    def test_modified_snapshot_with_wrong_checksum_is_not_certified(self):
+        path = self.write_snapshot("tampered.json", "tushare",
+                                  [["2026-12-31", 1], ["2027-01-01", 1], ["2027-01-02", 0]])
+        value = json.loads(path.read_text(encoding="utf-8"))
+        value["data"][1][1] = 0
+        path.write_text(json.dumps(value), encoding="utf-8")
+        with patch.object(config, "AUTOBUY_CALENDAR_SNAPSHOT_FILE", str(path)):
+            status, report = self.run_probe(datetime(2027, 1, 2, 9), "2027-01-01")
+        self.assertEqual(status, 1)
+        self.assertFalse(report["calendar"]["confident"])
+        self.assertEqual(report["calendar"]["snapshot_error"], "ValueError")
+
+    def test_tokenless_calendar_worker_never_calls_tushare(self):
+        import pickle
+        import sys
+        from autobuy import worker
+        result = self.root / "calendar.pkl"
+        request = self.root / "request.json"
+        request.write_text(json.dumps(dict(kind="calendar", now="2027-01-02T09:00:00",
+                                          timeout_seconds=30, result=str(result))), encoding="utf-8")
+        with patch.object(sys, "argv", ["worker", str(request)]), \
+             patch.dict(sys.modules, {"tushare": None}), \
+             patch("trade_calendar._fetch_tushare_rows", side_effect=AssertionError("不应外呼")) as fetch:
+            self.assertEqual(worker.main(), 0)
+        fetch.assert_not_called()
+        with result.open("rb") as stream:
+            report = pickle.load(stream)
+        self.assertFalse(report["degraded"])
+        self.assertTrue(report["confident"])
+        self.assertGreater(report["count"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -63,6 +63,25 @@ AUTOBUY_HISTORY_COLLECTOR_HOST=HOME-M10
 
 已验证 0.10.0 与 0.11.7；后续 SDK 升级仍需先做只读验证。只有已接入主采集服务的实例才使用 --gateway 验证历史灾备；其它公网机器不复制上游 Token。详细证据见仓库 docs/plans/autobuy_mootdx_compat_report_20270102.md。
 
+## 独立机器在元旦校验失败
+
+若 2027-01-02 的样本已有 85 根日线，最新日期为 2026-12-31，却显示 expected_date=2027-01-01，则是冷机器缺少权威交易日历，按工作日退化误判元旦。该错误与本地复权异常不同，无需据此更换行情节点。
+
+autobuy 随代码携带由主采集机 Tushare SSE 日历缓存导出的无凭证快照，覆盖 2026-09-03 至 2027-12-31，共 485 个连续自然日。首次计算完成日时补齐本地统一日历缓存；只替换缺失或非权威日期，已有 Tushare 记录优先，临时休市等更新不会被旧快照覆盖。无 Token 的日历工作进程也使用该快照，不导入 Tushare、不请求上游。
+
+第三台电脑在项目目录执行：
+
+```powershell
+git pull --ff-only
+miniqmt.bat autobuy-market-check --fail-first-node --output logs/mootdx_verify.json
+```
+
+2027-01-02 的报告应为 expected_date=2026-12-31、calendar.confident=true，两只样本 valid=true、passed=true。人为注入的 127.0.0.1:1 连接失败仍可出现在 recovery 中。报告中的 calendar.start/end 表示随代码快照的覆盖范围；calendar.source=local_cache 表示日期已从本地缓存读取。
+
+本修复无需在独立电脑安装 Tushare 或复制主采集机 Token。控制台沿用原命令与菜单；常驻 autobuy 须正常停止后按保存的账号和模式恢复，保留完整缓存、买入数据库和未知委托记录，不使用 --once 补跑。
+
+快照不是永久日历：主采集机继续刷新权威数据，独立机器应在覆盖期结束前更新快照或接入受控历史服务。校验器要求期望完成日至当前日之间每天均有权威日历；缺少权威日历（例如空缓存且快照损坏）或行情过期时，保持 passed=false，不能通过采信实际行情日期或工作日猜测放行。此处未改变全仓库统一日历在未知范围内的原有降级政策。验收依据见仓库 docs/plans/autobuy_calendar_report_20270102.md。
+
 ## 缓存与恢复
 
 - 服务端串行访问 Tushare，默认间隔 1.3 秒；按完整请求窗口缓存并合并同一窗口的并发读取。

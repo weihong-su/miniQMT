@@ -75,7 +75,9 @@ class _CalendarFixture(unittest.TestCase):
         """切换到空日历(模拟从未刷新成功)，返回该路径。"""
         empty = _new_temp_db()
         self.addCleanup(lambda: os.path.exists(empty) and os.remove(empty))
-        patch.object(trade_calendar, "cache_path", lambda override=None: empty).start()
+        patcher = patch.object(trade_calendar, "cache_path", lambda override=None: empty)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.addCleanup(trade_calendar.clear_cache)
         return empty
 

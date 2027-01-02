@@ -24,6 +24,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def completed_day(now):
+    from .calendar_cache import bootstrap_calendar
+    bootstrap_calendar(now)
     if (trade_calendar.is_trading_day(now)
             and now.strftime("%H:%M:%S") >= config.HISTORY_TODAY_DAILY_AVAILABLE_AFTER):
         return now.strftime("%Y-%m-%d")

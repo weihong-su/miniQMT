@@ -162,6 +162,7 @@ AUTOBUY_HISTORY_URL = os.environ.get("AUTOBUY_HISTORY_URL", "").strip().rstrip("
 AUTOBUY_HISTORY_API_KEY = os.environ.get("AUTOBUY_HISTORY_API_KEY", "").strip()
 AUTOBUY_HISTORY_KEY_FILE = os.environ.get("AUTOBUY_HISTORY_KEY_FILE", os.path.join("data", ".autobuy_history_key"))
 AUTOBUY_HISTORY_PORT = 18089
+AUTOBUY_CALENDAR_SNAPSHOT_FILE = os.path.join(os.path.dirname(__file__), "autobuy", "trade_calendar_snapshot.json")
 AUTOBUY_HISTORY_TIMEOUT_SECONDS = 10
 AUTOBUY_HISTORY_INTERVAL_SECONDS = 1.3
 AUTOBUY_HISTORY_CACHE_DAYS = 7
