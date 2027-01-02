@@ -263,6 +263,7 @@ Get-Content logs/qmt_trading.log -Wait  # Windows PowerShell
 ### 自动选股行情容错边界（2027-01-01）
 
 - 本轮 Mootdx 节点切换、熔断、自恢复及 Tushare 灾备**仅用于 autobuy 自动选股行情**；不要据此修改主程序 DataManager、持仓监控、止盈止损或交易通道。
+- autobuy 本地复权兼容已验证的 Mootdx 0.10.0 / 0.11.7：使用 _reversion 处理归一日期后的除权表；0.11.7 公开 reversion 增加 symbol 参数且转向新浪因子，不能继续三参数调用或只补代码后引入新来源。SDK 升级先做非空除权回归与只读验证，禁止通过跳过复权返回原价修复。
 - 单个 Tushare Token 只由指定主采集机使用；其它选股 worker 经 history_client 读取历史服务，不传递上游 Token 或交易凭证。未迁移的仓库外程序和旧版多机直连仍需单独处理。
 - 保留完整日线缓存、当日必要行情、联合策略完整性、14:20 截止、120 秒信号有效期、20 秒提交预留及未知委托防重。历史灾备不代表具备盘中板块灾备。
 - 实现见 autobuy/market_recovery.py、history_gateway.py、history_bulk.py；部署与限制见[行情容错文档](docs/site/miniqmt/autobuy-data-resilience.md)。
@@ -1048,7 +1049,7 @@ thread_monitor.get_status()
 | `grid_pause_after_full_exit` | critical | 全仓止盈或止损成交后的同股网格暂停 |
 | `positions_cache` | critical | 持仓缓存失效、版本触发与假空窗口防护 |
 | `settlement_export` | critical | 交割单、快照、净值、手续费及券商导入导出 |
-| `fast` | critical | 快速验证子集（当前配置 64 个模块、1671 次用例执行） |
+| `fast` | critical | 快速验证子集（当前配置 64 个模块、1678 次用例执行） |
 
 **测试统计（v2027.1 圣诞版）**：2026-12-25，在隔离模拟副本重新执行原回归器 `--all-with-fast`：**40组、210次模块执行、4836次用例执行全部通过**；唯一覆盖148模块、3226用例，失败/错误/跳过/加载失败均为0。与v3.9.9正式发布的4513次同口径，增加323次；执行次数与唯一数不能相加。详见[圣诞版发布报告](docs/plans/release_v2027.1_report_20261225.md)。
 

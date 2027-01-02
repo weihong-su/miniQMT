@@ -55,6 +55,14 @@ AUTOBUY_HISTORY_COLLECTOR_HOST=HOME-M10
 
 更新父进程应正常停止后恢复已保存账号和模式，保留 data/autobuy.db、防重记录、在途未知委托及全部完整缓存。不要用 --once 补跑已经结束的交易时点。
 
+## Mootdx 0.11.7 的本地复权异常
+
+若日志为 `stage=reversion`、`ValueError: The truth value of a DataFrame is ambiguous`，应检查代码与 SDK 的接口兼容。0.11.7 的公开 reversion 增加首位 symbol 参数；旧调用会把 DataFrame 当成代码。新版公开入口还会请求新浪复权因子，本项目已改用同一 SDK 的本地除权算法，维持原 Mootdx 口径。
+
+更新代码后运行 `miniqmt.bat autobuy-market-check --fail-first-node --output logs/mootdx_verify.json`，检查两只样本的实际来源为 Mootdx、日期有效且 passed=true。坏首节点的 connect 诊断可以保留；本地 reversion 异常应消失。不要以删除完整历史缓存或交易防重记录处理该兼容问题。
+
+已验证 0.10.0 与 0.11.7；后续 SDK 升级仍需先做只读验证。只有已接入主采集服务的实例才使用 --gateway 验证历史灾备；其它公网机器不复制上游 Token。详细证据见仓库 docs/plans/autobuy_mootdx_compat_report_20270102.md。
+
 ## 缓存与恢复
 
 - 服务端串行访问 Tushare，默认间隔 1.3 秒；按完整请求窗口缓存并合并同一窗口的并发读取。

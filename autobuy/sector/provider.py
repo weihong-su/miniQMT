@@ -672,7 +672,7 @@ class MootdxProvider:
         if time.monotonic() >= self.deadline:
             raise TimeoutError("个股历史已超过父任务预算")
         def fetch(adapter):
-            from mootdx.tools.reversion import reversion
+            from mootdx.tools.reversion import _reversion
             self._tls.stage = "bars"
             daily = adapter.bars(symbol=code, frequency=9, start=0, offset=count, adjust="")
             if daily is None or daily.empty:
@@ -687,7 +687,17 @@ class MootdxProvider:
             daily = daily.copy()
             daily["volume"] = daily["vol"] if "vol" in daily else daily["volume"]
             daily.index = pd.to_datetime(daily["datetime"] if "datetime" in daily else daily["date"])
-            daily = reversion(daily, xdxr, "qfq")
+            # 新版公开入口会请求新浪因子，沿用两个已验证版本共有的本地除权算法。
+            xdxr = xdxr.copy()
+            if all(column in xdxr for column in ("year", "month", "day")):
+                xdxr.index = pd.to_datetime(xdxr[["year", "month", "day"]], errors="raise")
+            elif "date" in xdxr:
+                xdxr.index = pd.to_datetime(xdxr["date"], errors="raise")
+            elif not isinstance(xdxr.index, pd.DatetimeIndex):
+                raise ValueError("除权记录缺少有效日期")
+            if xdxr.index.hasnans:
+                raise ValueError("除权记录包含无效日期")
+            daily = _reversion(bfq_data=daily, xdxr_data=xdxr.sort_index(), type_="qfq")
             daily["date"] = daily.index.strftime("%Y-%m-%d")
             return daily
         try:

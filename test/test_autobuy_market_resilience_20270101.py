@@ -483,7 +483,12 @@ class TestCollectorProcess(unittest.TestCase):
                    AUTOBUY_HISTORY_COLLECTOR_HOST=socket.gethostname(),
                    AUTOBUY_HISTORY_KEY_FILE=str(Path(temporary.name)/"key"),
                    AUTOBUY_HISTORY_DB=str(Path(temporary.name)/"history.db"))
-        command = [sys.executable, "-B", "-m", "autobuy.history_gateway", "--port", str(port)]
+        executable = sys.executable
+        if os.name == "nt" and sys.prefix != sys.base_prefix:
+            # 避免仅结束 venv 转发进程；保留该环境的依赖路径并直接持有实际子进程。
+            executable = sys._base_executable
+            env["PYTHONPATH"] = str(Path(sys.prefix) / "Lib" / "site-packages") + os.pathsep + env.get("PYTHONPATH", "")
+        command = [executable, "-B", "-m", "autobuy.history_gateway", "--port", str(port)]
         root = str(Path(__file__).resolve().parents[1])
         process = subprocess.Popen(command, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         def stop():
@@ -510,6 +515,67 @@ class TestCollectorProcess(unittest.TestCase):
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
         self.assertNotEqual(duplicate.returncode, 0)
         self.assertIn("BlockingIOError", duplicate.stdout.decode("utf-8", errors="replace"))
+
+
+
+class TestMootdxReversionCompatibility(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        cfg = AppConfig()
+        cfg.scan.history_cache_path = str(Path(temporary.name) / "history.pkl")
+        self.provider = MootdxProvider(cfg)
+        self.addCleanup(self.provider.close)
+        self.adapter = Mock(server=("sample", 7709))
+        self.raw = bars()
+        self.events = pd.DataFrame([dict(year=2026, month=12, day=30, category=1,
+                                        fenhong=0., peigu=0., peigujia=0., songzhuangu=10.)])
+        self.adapter.bars.return_value = self.raw
+        self.adapter.xdxr.return_value = self.events
+        self.provider._tls.adapter = self.adapter
+        control = patch.object(config, "AUTOBUY_HISTORY_URL", "")
+        control.start()
+        self.addCleanup(control.stop)
+
+    def test_new_public_reversion_is_not_called(self):
+        with patch("mootdx.tools.reversion.reversion",
+                   side_effect=ValueError("The truth value of a DataFrame is ambiguous")) as public:
+            result = self.provider.fetch_stock_daily("000001", 2)
+        self.assertEqual(result["close"].tolist(), [5., 5.])
+        public.assert_not_called()
+
+    def test_legacy_qfq_prices_and_latest_anchor_are_preserved(self):
+        result = self.provider.fetch_stock_daily("000001", 2)
+        self.assertEqual(result["close"].tolist(), [5., 5.])
+        self.assertEqual(result["date"].tolist(), ["2026-12-29", "2026-12-30"])
+
+    def test_corporate_actions_with_date_column_are_adjusted(self):
+        self.adapter.xdxr.return_value = self.events.drop(columns=["year", "month", "day"]).assign(date="2026-12-30")
+        result = self.provider.fetch_stock_daily("000001", 2)
+        self.assertEqual(result["close"].tolist(), [5., 5.])
+
+    def test_corporate_actions_with_datetime_index_are_adjusted(self):
+        self.adapter.xdxr.return_value = self.events.drop(columns=["year", "month", "day"]).set_axis(
+            pd.DatetimeIndex(["2026-12-30"]))
+        result = self.provider.fetch_stock_daily("000001", 2)
+        self.assertEqual(result["close"].tolist(), [5., 5.])
+
+    def test_invalid_event_dates_never_return_unadjusted_prices(self):
+        self.events.loc[0, "month"] = 99
+        with self.assertRaises(ValueError):
+            self.provider.fetch_stock_daily("000001", 2)
+
+    def test_adjustment_does_not_modify_shared_raw_frames(self):
+        raw, events = self.raw.copy(deep=True), self.events.copy(deep=True)
+        self.provider.fetch_stock_daily("000001", 2)
+        pd.testing.assert_frame_equal(self.raw, raw)
+        pd.testing.assert_frame_equal(self.events, events)
+
+    def test_empty_corporate_actions_do_not_need_adjustment(self):
+        self.adapter.xdxr.return_value = pd.DataFrame()
+        with patch("mootdx.tools.reversion._reversion", side_effect=AssertionError("不应复权")):
+            result = self.provider.fetch_stock_daily("000001", 2)
+        self.assertEqual(result["close"].tolist(), [10., 5.])
 
 
 if __name__ == "__main__":
